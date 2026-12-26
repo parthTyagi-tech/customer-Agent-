@@ -20,6 +20,9 @@ def create_app_pool(
         min_size=min_size,
         max_size=max_size,
         open=False,
+        check=AsyncConnectionPool.check_connection,
+        max_idle=120.0,
+        max_lifetime=900.0,
         kwargs={
             "autocommit": autocommit,
             "prepare_threshold": None,
