@@ -1,0 +1,86 @@
+services:
+  - type: web
+    name: orderdesk-backend
+    runtime: docker
+    region: singapore
+    plan: starter
+    numInstances: 1
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    preDeployCommand: python -m app.db.migrate && python -m app.db.seed --safe
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: BRIDGE_HOST
+        value: "0.0.0.0"
+      - key: BRIDGE_PORT
+        value: "3001"
+      - key: SESSION_DIR
+        value: /data/wa_session
+      - key: DATABASE_URL
+        sync: false
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: GOOGLE_API_FALLBACK_KEYS
+        value: "[]"
+      - key: MODEL_MAIN
+        sync: false
+      - key: MODEL_FAST
+        sync: false
+      - key: BRIDGE_SHARED_SECRET
+        sync: false
+      - key: BRIDGE_URL
+        sync: false
+      - key: BACKEND_URL
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: DASHBOARD_USER
+        sync: false
+      - key: DASHBOARD_PASSWORD
+        sync: false
+      - key: BURST_WAIT_SECONDS
+        value: "5"
+      - key: ORDER_CUTOFF_TIME
+        value: "17:00"
+      - key: TIMEZONE
+        value: Asia/Kolkata
+      - key: LARGE_ORDER_MULTIPLIER
+        value: "3.0"
+      - key: MAX_CLARIFY_ROUNDS
+        value: "2"
+
+  - type: pserv
+    name: wa-bridge
+    runtime: docker
+    region: singapore
+    plan: starter
+    numInstances: 1
+    dockerfilePath: ./wa-bridge/Dockerfile
+    dockerContext: ./wa-bridge
+    disk:
+      name: wa-session-disk
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: BRIDGE_HOST
+        value: "0.0.0.0"
+      - key: BRIDGE_PORT
+        value: "3001"
+      - key: SESSION_DIR
+        value: /data/wa_session
+      - key: BRIDGE_SHARED_SECRET
+        sync: false
+      - key: BACKEND_URL
+        sync: false
+      - key: SEND_MIN_INTERVAL_MS
+        value: "1000"
+      - key: WEBHOOK_MAX_RETRIES
+        value: "5"
+      - key: WEBHOOK_RETRY_BASE_MS
+        value: "500"
+      - key: RECONNECT_BASE_MS
+        value: "1000"
+      - key: RECONNECT_MAX_MS
+        value: "30000"

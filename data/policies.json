@@ -1,0 +1,26 @@
+[
+  {
+    "policy_key": "delivery_schedule",
+    "title": "Delivery Schedule",
+    "body": "Orders confirmed before the daily dispatch cutoff are delivered the next business day. Later orders ship on the following business day.",
+    "is_active": true
+  },
+  {
+    "policy_key": "payment_terms",
+    "title": "Payment Terms",
+    "body": "Approved shops may order within their credit limit. Payment on delivery and bank transfer are accepted. For credit limit increases or billing disputes, our staff will follow up.",
+    "is_active": true
+  },
+  {
+    "policy_key": "damaged_goods",
+    "title": "Damaged or Short Deliveries",
+    "body": "Report damaged crates, leaking bottles, or short deliveries on WhatsApp with a photo so a staff member can review and arrange a replacement or credit note.",
+    "is_active": true
+  },
+  {
+    "policy_key": "pricing_authority",
+    "title": "Pricing Policy",
+    "body": "All orders are billed at current catalog prices stored in the distributor system. Discounts and custom quotes require staff approval.",
+    "is_active": true
+  }
+]

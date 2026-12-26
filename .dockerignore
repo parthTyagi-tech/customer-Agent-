@@ -1,0 +1,17 @@
+.env
+.git
+.gitignore
+.venv
+__pycache__
+*.py[cod]
+.pytest_cache
+tests
+wa-bridge/node_modules
+wa-bridge/dist
+data/wa_session
+*.log
+README.md
+DEPLOY.md
+AGENTS.md
+render.yaml
+docker-compose.yml

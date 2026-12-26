@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Today's Orders — Order Desk{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Today's Orders ({{ today_iso }})</h1>
+  <a class="btn btn-secondary" href="/staff/orders.csv">Export CSV</a>
+</div>
+
+{% if orders %}
+  <div class="card-list">
+    {% for order in orders %}
+      <article class="card">
+        <div class="card-head">
+          <strong>{{ order.order_id }}</strong>
+          <span class="badge {{ 'badge-ok' if order.status == 'dispatched' else 'badge-warn' }}">{{ order.status }}</span>
+        </div>
+        <p class="card-title">{{ order.shop_name }} — {{ order.currency }} {{ order.grand_total }}</p>
+        <p class="muted">{{ order.phone }}{% if order.delivery_date %} · Delivery {{ order.delivery_date }}{% endif %}</p>
+        {% if order.lines %}
+          <ul class="compact-list">
+            {% for line in order.lines %}
+              <li>{{ line.product_name }} ({{ line.pack_size }}) × {{ line.quantity }}</li>
+            {% endfor %}
+          </ul>
+        {% endif %}
+        {% if order.status == 'confirmed' %}
+          <form method="post" action="/staff/orders/{{ order.order_id }}/dispatch" onsubmit="this.querySelectorAll('button').forEach(b=>b.disabled=true)">
+            <button type="submit" class="btn btn-primary">Mark Dispatched</button>
+          </form>
+        {% elif order.dispatched_by %}
+          <p class="muted">Dispatched by {{ order.dispatched_by }}</p>
+        {% endif %}
+      </article>
+    {% endfor %}
+  </div>
+{% else %}
+  <p class="empty">No confirmed or dispatched orders today.</p>
+{% endif %}
+{% endblock %}

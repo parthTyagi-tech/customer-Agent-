@@ -1,0 +1,118 @@
+{% extends "base.html" %}
+{% block title %}Case #{{ case.id }} — Order Desk{% endblock %}
+{% block content %}
+<a class="back-link" href="/staff/needs-attention">← Back to Needs Attention</a>
+<h1>Case #{{ case.id }}</h1>
+
+<section class="card">
+  <div class="card-head">
+    <span class="badge badge-warn">{{ case.reason_code }}</span>
+    <span class="badge badge-muted">{{ case.status }}</span>
+  </div>
+  <p class="card-title">{{ case.summary }}</p>
+  <p class="muted">
+    {% if shop %}{{ shop.shop_name }} · {% endif %}{{ case.phone }}
+    {% if case.order_id %} · Order {{ case.order_id }}{% endif %}
+  </p>
+
+  {% if details.issues %}
+    <h3>Flag Reasons</h3>
+    <ul class="issue-list">
+      {% for issue in details.issues %}
+        <li><strong>{{ issue.code }}:</strong> {{ issue.message }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  {% if details.unreadable_parts %}
+    <h3>Unreadable Parts</h3>
+    <ul>
+      {% for part in details.unreadable_parts %}<li>{{ part }}</li>{% endfor %}
+    </ul>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Original Messages</h2>
+  {% if details.messages %}
+    <ul class="msg-list">
+      {% for msg in details.messages %}<li>{{ msg }}</li>{% endfor %}
+    </ul>
+  {% else %}
+    <p class="empty">No text message body recorded.</p>
+  {% endif %}
+
+  {% if details.followup_messages %}
+    <h3>Follow-up Messages</h3>
+    <ul class="msg-list">
+      {% for msg in details.followup_messages %}
+        <li>{{ msg.text or '(media)' }} <span class="muted">({{ msg.received_at }})</span></li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  {% if transcript %}
+    <h3>Transcript</h3>
+    <p class="transcript">{{ transcript }}</p>
+  {% endif %}
+
+  {% for media in media_items %}
+    <div class="media-block">
+      {% if media.kind == 'audio' %}
+        <audio controls preload="none" src="/staff/media/{{ media.message_id }}"></audio>
+      {% else %}
+        <img class="case-photo" src="/staff/media/{{ media.message_id }}" alt="Shop photo {{ media.message_id }}">
+      {% endif %}
+    </div>
+  {% endfor %}
+</section>
+
+{% if case.status in ['open', 'in_review'] %}
+<section class="card">
+  <h2>Review & Decide</h2>
+  <form method="post" action="/staff/cases/{{ case.id }}/decide" onsubmit="this.querySelectorAll('button').forEach(b=>b.disabled=true)">
+    <h3>Parsed Lines</h3>
+    <div class="lines-editor">
+      {% for line in parsed_lines %}
+        <div class="line-row">
+          <select name="sku_id">
+            {% for p in catalogue %}
+              <option value="{{ p.sku_id }}" {% if p.sku_id == line.sku_id %}selected{% endif %}>
+                {{ p.sku_id }} — {{ p.name }} ({{ p.pack_size }})
+              </option>
+            {% endfor %}
+          </select>
+          <input type="number" name="quantity" min="1" value="{{ line.quantity }}" aria-label="Quantity">
+          <label class="remove-check">
+            <input type="checkbox" name="remove_index" value="{{ loop.index0 }}"> Remove
+          </label>
+        </div>
+      {% endfor %}
+      <div class="line-row">
+        <select name="sku_id">
+          <option value="">+ Add SKU (optional)</option>
+          {% for p in catalogue %}
+            <option value="{{ p.sku_id }}">{{ p.sku_id }} — {{ p.name }} ({{ p.pack_size }})</option>
+          {% endfor %}
+        </select>
+        <input type="number" name="quantity" min="1" placeholder="Qty" aria-label="New quantity">
+      </div>
+    </div>
+
+    <label class="field">
+      <span>Internal note</span>
+      <textarea name="note" rows="2" placeholder="Optional for approve, required for reject"></textarea>
+    </label>
+    <label class="field">
+      <span>Reply to shop</span>
+      <textarea name="reply_text" rows="2" placeholder="Optional plain text reply to shop"></textarea>
+    </label>
+
+    <div class="actions">
+      <button type="submit" name="action" value="approve" class="btn btn-primary">Approve</button>
+      <button type="submit" name="action" value="reject" class="btn btn-danger">Reject</button>
+    </div>
+  </form>
+</section>
+{% endif %}
+{% endblock %}

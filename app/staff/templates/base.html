@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Order Desk Staff{% endblock %}</title>
+  <link rel="stylesheet" href="/staff/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Order Desk</div>
+    <nav class="nav">
+      <a href="/staff/needs-attention" class="{{ 'active' if active_tab == 'needs_attention' else '' }}">Needs Attention</a>
+      <a href="/staff/orders" class="{{ 'active' if active_tab == 'orders' else '' }}">Today's Orders</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    {% if bridge_health and not bridge_health.connected %}
+      <div class="banner banner-error" role="alert">
+        <strong>WhatsApp Bridge Disconnected:</strong>
+        {{ bridge_health.connection }}
+        {% if bridge_health.error %} — {{ bridge_health.error }}{% endif %}.
+        Replies may not reach shops until reconnected.
+      </div>
+    {% elif bridge_health %}
+      <div class="banner banner-ok">
+        WhatsApp Bridge: <strong>Connected</strong>
+      </div>
+    {% endif %}
+
+    {% if notice %}
+      <div class="banner banner-info" role="status">
+        {% if notice == 'already_handled' %}This case was already handled.{% elif notice == 'already_dispatched' %}This order was already dispatched.{% elif notice == 'marked_dispatched' %}Order marked as dispatched.{% elif notice == 'decision_saved' %}Decision saved.{% else %}{{ notice }}{% endif %}
+      </div>
+    {% endif %}
+
+    {% if error %}
+      <div class="banner banner-error" role="alert">{{ error }}</div>
+    {% endif %}
+
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

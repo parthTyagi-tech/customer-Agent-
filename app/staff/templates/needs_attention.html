@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Needs Attention — Order Desk{% endblock %}
+{% block content %}
+<h1>Needs Attention</h1>
+
+<section class="section">
+  <h2>Staff Queue ({{ queue_items | length }})</h2>
+  {% if queue_items %}
+    <div class="card-list">
+      {% for item in queue_items %}
+        <article class="card">
+          <div class="card-head">
+            <span class="badge badge-warn">{{ item.reason_code }}</span>
+            <span class="muted">#{{ item.id }}</span>
+          </div>
+          <p class="card-title">{{ item.summary }}</p>
+          <p class="muted">{{ item.phone }}{% if item.order_id %} · {{ item.order_id }}{% endif %}</p>
+          <a class="btn btn-primary" href="/staff/cases/{{ item.id }}">Open Case</a>
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <p class="empty">No open staff queue items.</p>
+  {% endif %}
+</section>
+
+<section class="section">
+  <h2>Unanswered Drafts ({{ unanswered_drafts | length }})</h2>
+  {% if unanswered_drafts %}
+    <div class="card-list">
+      {% for draft in unanswered_drafts %}
+        <article class="card">
+          <div class="card-head">
+            <span class="badge badge-muted">{{ draft.status }}</span>
+            <span class="muted">v{{ draft.draft_version }}</span>
+          </div>
+          <p class="card-title">{{ draft.shop_name }} — {{ draft.currency }} {{ draft.grand_total }}</p>
+          <p class="muted">{{ draft.order_id }} · {{ draft.phone }}</p>
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <p class="empty">No unanswered drafts waiting on shops.</p>
+  {% endif %}
+</section>
+{% endblock %}

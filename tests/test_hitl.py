@@ -1,0 +1,365 @@
+import asyncio
+from datetime import datetime, timezone
+import os
+import sys
+from typing import Any
+import uuid
+
+from dotenv import load_dotenv
+import httpx
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.types import Command
+import pytest
+
+from app.db.pool import create_checkpoint_pool
+from app.graph.builder import GraphDeps, build_order_desk_graph
+from app.graph.runner import OrderDeskRunner
+from app.main import create_app
+from app.schemas import (
+    ClarifyInterruptPayload,
+    Intent,
+    IntentResult,
+    LineIssueCode,
+    ParsedLine,
+    ParsedOrder,
+    ReplyInterpretation,
+    ReplyKind,
+    ShopConfirmInterruptPayload,
+    StaffDecision,
+    StaffDecisionAction,
+    StaffReviewInterruptPayload,
+)
+from app.whatsapp.burst import BurstBatch, BurstItem
+from tests.test_graph import FakeLLM, FakeWhatsApp, InMemoryGraphStore, _settings
+from tests.test_whatsapp import InMemoryWebhookAndBurstStore
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+load_dotenv()
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+requires_db = pytest.mark.skipif(not DATABASE_URL, reason="DATABASE_URL not configured")
+
+UTC_NOW = datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc)
+
+
+def _batch(
+    message_id: str,
+    text: str,
+    *,
+    phone: str = "+910000000001",
+    shop_id: str | None = "SHP-001",
+    expected_draft_version: int | None = None,
+) -> BurstBatch:
+    row: dict[str, Any] = {
+        "id": 1,
+        "message_id": message_id,
+        "phone": phone,
+        "chat_id": f"{phone.lstrip('+')}@s.whatsapp.net",
+        "shop_id": shop_id,
+        "type": "text",
+        "text": text,
+        "has_media": False,
+        "received_at": UTC_NOW,
+    }
+    if expected_draft_version is not None:
+        row["expected_draft_version"] = expected_draft_version
+    return BurstBatch(
+        phone=phone,
+        chat_id=row["chat_id"],
+        shop_id=shop_id,
+        items=[BurstItem(row=row)],
+    )
+
+
+async def test_clarify_then_confirm_payloads_and_no_resend() -> None:
+    store = InMemoryGraphStore()
+    burst_store = InMemoryWebhookAndBurstStore()
+    wa = FakeWhatsApp()
+    llm = FakeLLM(
+        intent=IntentResult(intent=Intent.NEW_ORDER, language="en", reason="order"),
+        parsed_orders=[
+            ParsedOrder(
+                lines=[
+                    ParsedLine(
+                        raw_phrase="2 cola",
+                        sku_id=None,
+                        candidate_sku_ids=["COLA-300", "COLA-750"],
+                        quantity=2,
+                        unit="case",
+                        issue=LineIssueCode.AMBIGUOUS_SKU,
+                    )
+                ]
+            )
+        ],
+        replies=[
+            ReplyInterpretation(kind=ReplyKind.CHOICE, selected_sku_id="COLA-300", language="en", reason="300ml"),
+            ReplyInterpretation(kind=ReplyKind.YES, language="en", reason="yes"),
+        ],
+    )
+    graph = build_order_desk_graph(
+        GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(), now_fn=lambda: UTC_NOW),
+        checkpointer=MemorySaver(),
+    )
+    runner = OrderDeskRunner(graph=graph, graph_store=store, burst_store=burst_store, llm=llm, whatsapp=wa)
+
+    burst_store.messages["M-1"] = {"status": "processing"}
+    r1 = await runner.handle_batch(_batch("M-1", "2 cola"))
+    c_payload = ClarifyInterruptPayload.model_validate(r1["__interrupt__"][0].value)
+    assert c_payload.draft_version == 1
+
+    burst_store.messages["M-2"] = {"status": "processing"}
+    r2 = await runner.handle_batch(_batch("M-2", "300ml cans"))
+    s_payload = ShopConfirmInterruptPayload.model_validate(r2["__interrupt__"][0].value)
+    assert s_payload.draft_version == 2
+
+    burst_store.messages["M-3"] = {"status": "processing"}
+    r3 = await runner.handle_batch(_batch("M-3", "yes"))
+    assert r3["outcome"] == "confirmed_order"
+    assert llm.compose_goals.count("ask_shop_to_clarify_order_issues") == 1
+    assert llm.compose_goals.count("present_order_summary_and_ask_confirmation") == 1
+    assert store.products["COLA-300"]["stock"] == 18
+
+
+async def test_change_after_summary_updates_version_and_never_confirms_old_draft() -> None:
+    store = InMemoryGraphStore()
+    burst_store = InMemoryWebhookAndBurstStore()
+    wa = FakeWhatsApp()
+    llm = FakeLLM(
+        parsed_orders=[
+            ParsedOrder(lines=[ParsedLine(raw_phrase="2 cola", sku_id="COLA-300", quantity=2, unit="case")]),
+            ParsedOrder(lines=[ParsedLine(raw_phrase="4 cola", sku_id="COLA-300", quantity=4, unit="case")]),
+        ],
+        replies=[
+            ReplyInterpretation(kind=ReplyKind.CORRECTION, correction_text="make it 4 cases", language="en", reason="changed qty"),
+            ReplyInterpretation(kind=ReplyKind.YES, language="en", reason="confirmed v2"),
+        ],
+    )
+    graph = build_order_desk_graph(
+        GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(), now_fn=lambda: UTC_NOW),
+        checkpointer=MemorySaver(),
+    )
+    runner = OrderDeskRunner(graph=graph, graph_store=store, burst_store=burst_store, llm=llm, whatsapp=wa)
+
+    burst_store.messages["M-1"] = {"status": "processing"}
+    p1 = await runner.handle_batch(_batch("M-1", "2 cases cola"))
+    v1 = ShopConfirmInterruptPayload.model_validate(p1["__interrupt__"][0].value)
+    assert v1.draft_version == 1
+
+    burst_store.messages["M-2"] = {"status": "processing"}
+    p2 = await runner.handle_batch(_batch("M-2", "make it 4 cases"))
+    v2 = ShopConfirmInterruptPayload.model_validate(p2["__interrupt__"][0].value)
+    assert v2.draft_version == 2
+    assert store.products["COLA-300"]["stock"] == 20  # v1 was never confirmed
+
+    burst_store.messages["M-3"] = {"status": "processing"}
+    done = await runner.handle_batch(_batch("M-3", "yes"))
+    assert done["outcome"] == "confirmed_order"
+    assert store.products["COLA-300"]["stock"] == 16  # 4 cases reserved
+
+
+async def test_yes_arriving_for_old_draft_version_resends_latest_summary() -> None:
+    store = InMemoryGraphStore()
+    burst_store = InMemoryWebhookAndBurstStore()
+    wa = FakeWhatsApp()
+    llm = FakeLLM(
+        parsed_orders=[
+            ParsedOrder(lines=[ParsedLine(raw_phrase="2 cola", sku_id="COLA-300", quantity=2, unit="case")]),
+            ParsedOrder(lines=[ParsedLine(raw_phrase="5 cola", sku_id="COLA-300", quantity=5, unit="case")]),
+        ],
+        replies=[
+            ReplyInterpretation(kind=ReplyKind.CORRECTION, correction_text="5 cases", language="en", reason="change"),
+            ReplyInterpretation(kind=ReplyKind.YES, language="en", reason="stale yes for v1"),
+            ReplyInterpretation(kind=ReplyKind.YES, language="en", reason="fresh yes for v2"),
+        ],
+    )
+    graph = build_order_desk_graph(
+        GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(), now_fn=lambda: UTC_NOW),
+        checkpointer=MemorySaver(),
+    )
+    runner = OrderDeskRunner(graph=graph, graph_store=store, burst_store=burst_store, llm=llm, whatsapp=wa)
+
+    for mid in ("M-1", "M-2", "M-3", "M-4"):
+        burst_store.messages[mid] = {"status": "processing"}
+
+    await runner.handle_batch(_batch("M-1", "2 cases cola"))
+    await runner.handle_batch(_batch("M-2", "make it 5 cases"))
+
+    # Stale yes referencing draft_version=1 MUST NOT confirm v2!
+    repaused = await runner.handle_batch(_batch("M-3", "yes", expected_draft_version=1))
+    assert "__interrupt__" in repaused
+    payload = ShopConfirmInterruptPayload.model_validate(repaused["__interrupt__"][0].value)
+    assert payload.draft_version == 2
+    assert store.products["COLA-300"]["stock"] == 20
+    assert llm.compose_goals.count("present_order_summary_and_ask_confirmation") == 3
+
+    # Fresh yes referencing v2 confirms cleanly
+    done = await runner.handle_batch(_batch("M-4", "yes", expected_draft_version=2))
+    assert done["outcome"] == "confirmed_order"
+    assert store.products["COLA-300"]["stock"] == 15
+
+
+async def test_pending_staff_review_appends_message_and_keeps_paused() -> None:
+    store = InMemoryGraphStore()
+    burst_store = InMemoryWebhookAndBurstStore()
+    wa = FakeWhatsApp()
+    llm = FakeLLM(intent=IntentResult(intent=Intent.COMPLAINT, language="en", reason="damaged crate"))
+    graph = build_order_desk_graph(
+        GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(), now_fn=lambda: UTC_NOW),
+        checkpointer=MemorySaver(),
+    )
+    runner = OrderDeskRunner(graph=graph, graph_store=store, burst_store=burst_store, llm=llm, whatsapp=wa)
+
+    burst_store.messages["M-1"] = {"status": "processing"}
+    paused = await runner.handle_batch(_batch("M-1", "bottles broke"))
+    sr_payload = StaffReviewInterruptPayload.model_validate(paused["__interrupt__"][0].value)
+    assert sr_payload.queue_item_id == 1
+
+    # Shop sends follow-up while staff_review is paused
+    burst_store.messages["M-2"] = {"status": "processing"}
+    followup_res = await runner.handle_batch(_batch("M-2", "3 cans leaked too"))
+    assert followup_res["action"] == "appended_to_staff_case"
+    assert store.staff_queue[0]["details"]["followup_messages"][0]["text"] == "3 cans leaked too"
+    assert "acknowledge_staff_still_checking_case" in llm.compose_goals
+
+    # staff_review interrupt is still paused and can be resolved by staff
+    thread_id = store.threads["SHP-001"]
+    decision = StaffDecision(
+        queue_item_id=1,
+        action=StaffDecisionAction.REPLY,
+        decided_by="ops_1",
+        reply_text="Replacement crate scheduled.",
+        decided_at=UTC_NOW,
+    )
+    resolved = await graph.ainvoke(
+        Command(resume=decision.model_dump(mode="json")),
+        {"configurable": {"thread_id": thread_id}},
+    )
+    assert resolved["outcome"] == "answered_question"
+    assert store.staff_queue[0]["status"] == "resolved"
+
+
+async def test_duplicate_webhook_during_pause_does_not_double_resume() -> None:
+    store = InMemoryGraphStore()
+    webhook_store = InMemoryWebhookAndBurstStore()
+    wa = FakeWhatsApp()
+    llm = FakeLLM(
+        parsed_orders=[
+            ParsedOrder(lines=[ParsedLine(raw_phrase="2 cola", sku_id="COLA-300", quantity=2, unit="case")])
+        ],
+        replies=[ReplyInterpretation(kind=ReplyKind.YES, language="en", reason="yes")],
+    )
+    graph = build_order_desk_graph(
+        GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(burst_wait_seconds=0.01), now_fn=lambda: UTC_NOW),
+        checkpointer=MemorySaver(),
+    )
+    runner = OrderDeskRunner(graph=graph, graph_store=store, burst_store=webhook_store, llm=llm, whatsapp=wa)
+    settings = _settings(burst_wait_seconds=0.01)
+    app = create_app(
+        settings=settings,
+        webhook_repo=webhook_store,
+        burst_store=webhook_store,
+        whatsapp_client=wa,
+        batch_handler=runner.handle_batch,
+        staff_followup_text="Staff will follow up.",
+    )
+    headers = {"X-Bridge-Secret": settings.bridge_shared_secret.get_secret_value()}
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            r1 = await client.post(
+                "/webhook",
+                headers=headers,
+                json={
+                    "message_id": "DUP-1",
+                    "phone": "+910000000001",
+                    "chat_id": "910000000001@s.whatsapp.net",
+                    "type": "text",
+                    "text": "2 cases cola",
+                    "received_at": UTC_NOW.isoformat(),
+                },
+            )
+            await asyncio.sleep(0.03)
+            await app.state.burst_processor.flush_all()
+
+            r_dup = await client.post(
+                "/webhook",
+                headers=headers,
+                json={
+                    "message_id": "DUP-1",
+                    "phone": "+910000000001",
+                    "chat_id": "910000000001@s.whatsapp.net",
+                    "type": "text",
+                    "text": "2 cases cola",
+                    "received_at": UTC_NOW.isoformat(),
+                },
+            )
+            await app.state.burst_processor.flush_all()
+
+    assert r1.status_code == 202
+    assert r_dup.status_code == 200
+    assert r_dup.json()["status"] == "duplicate"
+    # Silence confirms nothing; unanswered draft visible in dashboard query
+    unanswered = await store.list_unanswered_drafts()
+    assert len(unanswered) == 1
+    assert unanswered[0]["status"] == "awaiting_confirmation"
+    assert store.products["COLA-300"]["stock"] == 20
+
+
+@requires_db
+async def test_restart_app_between_question_and_answer_neon() -> None:
+    thread_id = f"thr-restart-{uuid.uuid4().hex[:10]}"
+    store = InMemoryGraphStore()
+    store.threads["SHP-001"] = thread_id
+    burst_store = InMemoryWebhookAndBurstStore()
+    wa = FakeWhatsApp()
+    llm = FakeLLM(
+        parsed_orders=[
+            ParsedOrder(lines=[ParsedLine(raw_phrase="2 cola", sku_id="COLA-300", quantity=2, unit="case")])
+        ],
+        replies=[ReplyInterpretation(kind=ReplyKind.YES, language="en", reason="yes")],
+    )
+
+    # Instance 1: sends summary and pauses at shop_confirm, then shuts down completely
+    pool1 = create_checkpoint_pool(DATABASE_URL, min_size=1, max_size=2)
+    await pool1.open()
+    try:
+        saver1 = AsyncPostgresSaver(pool1)
+        await saver1.setup()
+        graph1 = build_order_desk_graph(
+            GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(), now_fn=lambda: UTC_NOW),
+            checkpointer=saver1,
+        )
+        runner1 = OrderDeskRunner(graph=graph1, graph_store=store, burst_store=burst_store, llm=llm, whatsapp=wa)
+        burst_store.messages["MR-1"] = {"status": "processing"}
+        paused = await runner1.handle_batch(_batch("MR-1", "2 cases cola"))
+        assert paused["__interrupt__"][0].value["kind"] == "shop_confirm"
+    finally:
+        await pool1.close()
+
+    # Instance 2: brand new pool, saver, graph, and runner after "restart"
+    pool2 = create_checkpoint_pool(DATABASE_URL, min_size=1, max_size=2)
+    await pool2.open()
+    try:
+        saver2 = AsyncPostgresSaver(pool2)
+        graph2 = build_order_desk_graph(
+            GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(), now_fn=lambda: UTC_NOW),
+            checkpointer=saver2,
+        )
+        runner2 = OrderDeskRunner(graph=graph2, graph_store=store, burst_store=burst_store, llm=llm, whatsapp=wa)
+        burst_store.messages["MR-2"] = {"status": "processing"}
+        done = await runner2.handle_batch(_batch("MR-2", "yes"))
+        assert done["outcome"] == "confirmed_order"
+        assert store.products["COLA-300"]["stock"] == 18
+        assert llm.compose_goals.count("present_order_summary_and_ask_confirmation") == 1
+
+        async with pool2.connection() as conn:
+            await conn.execute("DELETE FROM checkpoint_writes WHERE thread_id = %s", (thread_id,))
+            await conn.execute("DELETE FROM checkpoint_blobs WHERE thread_id = %s", (thread_id,))
+            await conn.execute("DELETE FROM checkpoints WHERE thread_id = %s", (thread_id,))
+    finally:
+        await pool2.close()
