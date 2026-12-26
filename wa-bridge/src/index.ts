@@ -38,6 +38,8 @@ const logger = pino({
 
 let connectionState: ConnectionState = 'connecting'
 let activeSocket: WASocket | null = null
+let latestQr: string | null = null
+let latestQrAt: string | null = null
 let reconnectAttempt = 0
 let shuttingDown = false
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -81,12 +83,16 @@ async function startSocket(): Promise<void> {
     const { connection, lastDisconnect, qr } = update
 
     if (qr) {
-      logger.info('Scan QR code below to link WhatsApp:')
+      latestQr = qr
+      latestQrAt = new Date().toISOString()
+      logger.info('Scan QR code below to link WhatsApp (or open /staff/wa-qr):')
       qrcode.generate(qr, { small: true })
     }
 
     if (connection === 'open') {
       connectionState = 'open'
+      latestQr = null
+      latestQrAt = null
       reconnectAttempt = 0
       logger.info('WhatsApp bridge connected')
     }
@@ -96,6 +102,8 @@ async function startSocket(): Promise<void> {
       if (statusCode === DisconnectReason.loggedOut) {
         connectionState = 'logged_out'
         activeSocket = null
+        latestQr = null
+        latestQrAt = null
         logger.error('WhatsApp session logged out. Stopping reconnect; delete SESSION_DIR and re-link.')
         return
       }
@@ -182,6 +190,7 @@ const server = createBridgeServer({
   sharedSecret: config.bridgeSharedSecret,
   sendMinIntervalMs: config.sendMinIntervalMs,
   getConnectionState: () => connectionState,
+  getQrState: () => ({ qr: latestQr, updatedAt: latestQrAt }),
   sendTextMessage: async (chatId: string, text: string) => {
     if (!activeSocket) {
       throw new Error('Socket not connected')

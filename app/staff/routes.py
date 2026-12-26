@@ -38,6 +38,21 @@ async def _fetch_bridge_health(request: Request) -> dict[str, Any]:
     return {"connected": False, "connection": "unknown", "error": "Health check unavailable"}
 
 
+async def _fetch_bridge_qr(request: Request) -> dict[str, Any]:
+    client = getattr(request.app.state, "whatsapp_client", None)
+    get_qr = getattr(client, "get_qr", None)
+    if get_qr is not None:
+        return await get_qr()
+    return {
+        "connected": False,
+        "connection": "unavailable",
+        "has_qr": False,
+        "qr_svg": None,
+        "updated_at": None,
+        "error": "QR endpoint unavailable",
+    }
+
+
 def _now_utc(request: Request) -> datetime:
     now_fn = getattr(request.app.state, "now_fn", None)
     return now_fn() if now_fn is not None else datetime.now(timezone.utc)
@@ -275,6 +290,41 @@ async def serve_case_media(request: Request, message_id: str) -> Response:
         content=bytes(media["media_bytes"]),
         media_type=str(media["media_content_type"]),
         headers={"X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.get("/wa-qr", response_class=HTMLResponse)
+async def whatsapp_qr_page(request: Request) -> HTMLResponse:
+    qr_state = await _fetch_bridge_qr(request)
+    bridge_health = await _fetch_bridge_health(request)
+    return templates.TemplateResponse(
+        request=request,
+        name="wa_qr.html",
+        context={
+            "active_tab": "wa_qr",
+            "bridge_health": bridge_health,
+            "qr_state": qr_state,
+            "cache_bust": int(_now_utc(request).timestamp()),
+            "notice": request.query_params.get("notice"),
+            "error": request.query_params.get("error"),
+        },
+    )
+
+
+@router.get("/wa-qr.svg")
+async def whatsapp_qr_svg(request: Request) -> Response:
+    qr_state = await _fetch_bridge_qr(request)
+    qr_svg = qr_state.get("qr_svg")
+    if not qr_state.get("has_qr") or not isinstance(qr_svg, str):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No QR code available")
+    return Response(
+        content=qr_svg,
+        media_type="image/svg+xml",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 

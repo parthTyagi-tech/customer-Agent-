@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Link WhatsApp — Order Desk Staff{% endblock %}
+{% block content %}
+  {% if not qr_state.connected %}
+    <meta http-equiv="refresh" content="10">
+  {% endif %}
+
+  <div class="page-head">
+    <h1>Link WhatsApp</h1>
+    <a class="btn" href="/staff/wa-qr">Refresh Now</a>
+  </div>
+
+  {% if qr_state.connected %}
+    <div class="card">
+      <p><strong>WhatsApp is connected!</strong> No QR code is needed.</p>
+      <p>You can now head back to <a href="/staff/needs-attention">Needs Attention</a> or <a href="/staff/orders">Today's Orders</a>.</p>
+    </div>
+  {% elif qr_state.has_qr %}
+    <div class="card" style="text-align: center; background: #ffffff; padding: 1.5rem;">
+      <p style="margin-top: 0; color: #111827;">
+        Open <strong>WhatsApp &rarr; Linked Devices &rarr; Link a Device</strong> on your phone and scan this code.
+      </p>
+      <div style="display: inline-block; background: #ffffff; padding: 16px; border: 1px solid #d1d5db; border-radius: 8px;">
+        <img
+          src="/staff/wa-qr.svg?t={{ cache_bust }}"
+          alt="WhatsApp pairing QR code"
+          width="320"
+          height="320"
+          style="display: block; max-width: 100%; height: auto;"
+        >
+      </div>
+      {% if qr_state.updated_at %}
+        <p class="muted" style="margin-bottom: 0.25rem;">Generated at: {{ qr_state.updated_at }}</p>
+      {% endif %}
+      <p class="muted" style="margin-top: 0.25rem;">This page auto-refreshes every 10 seconds.</p>
+    </div>
+  {% elif qr_state.error %}
+    <div class="card">
+      <p><strong>Could not load QR code from wa-bridge:</strong> {{ qr_state.error }}</p>
+      <p class="muted">This page auto-refreshes every 10 seconds.</p>
+    </div>
+  {% else %}
+    <div class="card">
+      <p>Waiting for WhatsApp bridge to generate a QR code (state: <strong>{{ qr_state.connection }}</strong>)…</p>
+      <p class="muted">This page auto-refreshes every 10 seconds.</p>
+    </div>
+  {% endif %}
+{% endblock %}

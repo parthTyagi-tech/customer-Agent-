@@ -65,3 +65,32 @@ class BridgeWhatsAppClient:
                 "connection": "unreachable",
                 "error": str(exc),
             }
+
+    async def get_qr(self) -> dict[str, Any]:
+        """Fetch latest WhatsApp pairing QR SVG from the authenticated bridge."""
+        try:
+            response = await self._http_client.get(
+                f"{self._bridge_url}/qr",
+                headers={"X-Bridge-Secret": self._shared_secret},
+                timeout=3.0,
+            )
+            response.raise_for_status()
+            data = response.json()
+            qr_svg = data.get("qr_svg")
+            return {
+                "connected": bool(data.get("connected", False)),
+                "connection": str(data.get("connection", "unknown")),
+                "has_qr": bool(data.get("has_qr", False)) and isinstance(qr_svg, str),
+                "qr_svg": qr_svg if isinstance(qr_svg, str) else None,
+                "updated_at": data.get("updated_at"),
+                "error": None,
+            }
+        except Exception as exc:  # noqa: BLE001 — surface bridge errors clearly in dashboard
+            return {
+                "connected": False,
+                "connection": "unreachable",
+                "has_qr": False,
+                "qr_svg": None,
+                "updated_at": None,
+                "error": str(exc),
+            }

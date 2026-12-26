@@ -368,3 +368,37 @@ async def test_change_after_dispatch_refused_and_sent_to_staff_queue() -> None:
     assert paused["__interrupt__"][0].value["kind"] == "staff_review"
     assert paused["__interrupt__"][0].value["reason_code"] == "change_after_dispatch"
     assert graph_store.orders["ORD-DISP-1"]["status"] == "dispatched"
+
+
+async def test_wa_qr_page_and_svg_require_auth_and_render_safely() -> None:
+    class FakeQrWhatsApp(FakeWhatsApp):
+        async def get_qr(self) -> dict[str, Any]:
+            return {
+                "connected": False,
+                "connection": "connecting",
+                "has_qr": True,
+                "qr_svg": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#ffffff"/></svg>',
+                "updated_at": "2026-12-27T00:00:00.000Z",
+                "error": None,
+            }
+
+    app = _make_app(
+        InMemoryStaffStore(),
+        bridge_connected=False,
+        whatsapp_client=FakeQrWhatsApp(),
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            r_unauth = await client.get("/staff/wa-qr")
+            r_page = await client.get("/staff/wa-qr", auth=STAFF_AUTH)
+            r_svg = await client.get("/staff/wa-qr.svg", auth=STAFF_AUTH)
+
+    assert r_unauth.status_code == 401
+    assert r_page.status_code == 200
+    assert "/staff/wa-qr.svg" in r_page.text
+    assert r_svg.status_code == 200
+    assert r_svg.headers["content-type"].startswith("image/svg+xml")
+    assert r_svg.headers["cache-control"] == "no-store"
+    assert r_svg.headers["x-content-type-options"] == "nosniff"
+    assert "sandbox" in r_svg.headers["content-security-policy"]
+    assert r_svg.text.startswith("<svg ")

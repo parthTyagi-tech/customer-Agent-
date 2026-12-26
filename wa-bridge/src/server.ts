@@ -2,8 +2,14 @@ import crypto from 'node:crypto'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 
 import { isDirectChatJid } from './filter.js'
+import { renderQrSvg } from './qr.js'
 
 export type ConnectionState = 'connecting' | 'open' | 'close' | 'logged_out'
+
+export interface QrState {
+  qr: string | null
+  updatedAt: string | null
+}
 
 export interface BridgeServerOptions {
   host: string
@@ -11,6 +17,7 @@ export interface BridgeServerOptions {
   sharedSecret: string
   sendMinIntervalMs: number
   getConnectionState: () => ConnectionState
+  getQrState?: () => QrState
   sendTextMessage: (chatId: string, text: string) => Promise<string | null>
 }
 
@@ -92,6 +99,27 @@ export function createBridgeServer(options: BridgeServerOptions): http.Server {
         status: 'ok',
         connection,
         connected: connection === 'open',
+      })
+      return
+    }
+
+    if (req.method === 'GET' && urlPath === '/qr') {
+      const rawHeader = req.headers['x-bridge-secret']
+      const provided = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader
+      if (!secretsEqual(provided, options.sharedSecret)) {
+        sendJson(res, 401, { error: 'unauthorized' })
+        return
+      }
+      const connection = options.getConnectionState()
+      const qrState = options.getQrState?.() ?? { qr: null, updatedAt: null }
+      const qrSvg = connection === 'open' || !qrState.qr ? null : renderQrSvg(qrState.qr)
+      sendJson(res, 200, {
+        status: 'ok',
+        connection,
+        connected: connection === 'open',
+        has_qr: qrSvg !== null,
+        qr_svg: qrSvg,
+        updated_at: qrSvg !== null ? qrState.updatedAt : null,
       })
       return
     }

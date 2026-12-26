@@ -71,3 +71,57 @@ test('bridge server handles health, auth, direct-chat check, and reply spacing',
     )
   }
 })
+
+test('bridge server exposes secret-protected GET /qr with black-on-white SVG when disconnected', async () => {
+  let state: 'connecting' | 'open' = 'connecting'
+  const server = createBridgeServer({
+    host: '127.0.0.1',
+    port: 0,
+    sharedSecret: 'secret-value',
+    sendMinIntervalMs: 0,
+    getConnectionState: () => state,
+    getQrState: () => ({ qr: '2@demo-qr-payload', updatedAt: '2026-12-27T00:00:00.000Z' }),
+    sendTextMessage: async () => null,
+  })
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const { port } = server.address() as AddressInfo
+  const baseUrl = `http://127.0.0.1:${port}`
+
+  try {
+    const unauth = await fetch(`${baseUrl}/qr`)
+    assert.equal(unauth.status, 401)
+
+    const qrRes = await fetch(`${baseUrl}/qr`, {
+      headers: { 'X-Bridge-Secret': 'secret-value' },
+    })
+    assert.equal(qrRes.status, 200)
+    const qrBody = (await qrRes.json()) as {
+      connected: boolean
+      has_qr: boolean
+      qr_svg: string | null
+    }
+    assert.equal(qrBody.connected, false)
+    assert.equal(qrBody.has_qr, true)
+    assert.ok(qrBody.qr_svg?.startsWith('<svg '))
+    assert.ok(qrBody.qr_svg?.includes('fill="#ffffff"'))
+    assert.ok(qrBody.qr_svg?.includes('fill="#000000"'))
+
+    state = 'open'
+    const connectedRes = await fetch(`${baseUrl}/qr`, {
+      headers: { 'X-Bridge-Secret': 'secret-value' },
+    })
+    const connectedBody = (await connectedRes.json()) as {
+      connected: boolean
+      has_qr: boolean
+      qr_svg: string | null
+    }
+    assert.equal(connectedBody.connected, true)
+    assert.equal(connectedBody.has_qr, false)
+    assert.equal(connectedBody.qr_svg, null)
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    )
+  }
+})
