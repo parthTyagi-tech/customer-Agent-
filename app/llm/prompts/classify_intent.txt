@@ -12,11 +12,11 @@ Using the shop's incoming message(s), the current order draft (if any), and any 
 - reject: shop rejects or declines the current summary/draft
 - answer_question: shop is answering a pending clarifying question
 - order_status: shop is asking about the status of a past or current order
-- stock_or_price_query: shop is asking about availability, stock, or catalog price
+- stock_or_price_query: shop is asking about product availability, stock, catalog price, delivery cutoff time or schedule, payment terms, pricing policy, or damaged-goods reporting procedure
 - greeting: simple greeting or conversation opener with no order/question yet
 - register_shop: new or unregistered shop wants to register an account
 - complaint: shop reports damaged/short/late delivery, billing dispute, or dissatisfaction
-- other: anything that does not fit the categories above
+- other: custom discounts, special credit increases, negotiations, or anything requiring human approval that does not fit the categories above
 
 Return IntentResult with:
 - intent: exact enum value above

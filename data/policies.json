@@ -2,7 +2,7 @@
   {
     "policy_key": "delivery_schedule",
     "title": "Delivery Schedule",
-    "body": "Orders confirmed before the daily dispatch cutoff are delivered the next business day. Later orders ship on the following business day.",
+    "body": "Orders confirmed before the daily dispatch cutoff time are scheduled for same-day delivery. Orders confirmed after the daily dispatch cutoff are automatically moved to the next day.",
     "is_active": true
   },
   {

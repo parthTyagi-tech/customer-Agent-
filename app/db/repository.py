@@ -956,7 +956,39 @@ async def cancel_order_with_event(
     actor_id: str,
     message_id: str | None = None,
 ) -> dict[str, Any] | None:
+    """Atomically cancel a non-dispatched order and restore stock if it was confirmed."""
     async with conn.transaction():
+        existing_cur = await conn.execute(
+            "SELECT * FROM orders WHERE order_id = %s FOR UPDATE",
+            (order_id,),
+        )
+        existing = await existing_cur.fetchone()
+        if existing is None or existing["status"] in {"dispatched", "cancelled"}:
+            return None
+
+        previous_status = str(existing["status"])
+        if previous_status == "confirmed":
+            lines_cur = await conn.execute(
+                """
+                SELECT sku_id, quantity
+                FROM order_lines
+                WHERE order_id = %s
+                ORDER BY sku_id ASC
+                """,
+                (order_id,),
+            )
+            order_lines = await lines_cur.fetchall()
+            for line in order_lines:
+                await conn.execute(
+                    """
+                    UPDATE products
+                    SET stock = stock + %s,
+                        updated_at = NOW()
+                    WHERE sku_id = %s
+                    """,
+                    (int(line["quantity"]), line["sku_id"]),
+                )
+
         cur = await conn.execute(
             """
             UPDATE orders
@@ -968,8 +1000,7 @@ async def cancel_order_with_event(
             (order_id,),
         )
         row = await cur.fetchone()
-        if row is None:
-            return None
+        assert row is not None
         await append_order_event(
             conn,
             order_id=order_id,
@@ -977,7 +1008,7 @@ async def cancel_order_with_event(
             actor_type=actor_type,
             actor_id=actor_id,
             message_id=message_id,
-            details={"status": "cancelled"},
+            details={"status": "cancelled", "previous_status": previous_status},
         )
         return row
 
@@ -1225,6 +1256,29 @@ async def create_or_activate_shop(
             "can_order": True,
         },
     )
+
+
+async def set_staff_case_thread_id(
+    conn: psycopg.AsyncConnection,
+    queue_item_id: int,
+    thread_id: str,
+) -> dict[str, Any] | None:
+    cur = await conn.execute(
+        """
+        UPDATE staff_queue
+        SET details_json = jsonb_set(
+                COALESCE(details_json, '{}'::jsonb),
+                '{thread_id}',
+                to_jsonb(%s::text),
+                TRUE
+            ),
+            updated_at = NOW()
+        WHERE id = %s
+        RETURNING *
+        """,
+        (thread_id, queue_item_id),
+    )
+    return await cur.fetchone()
 
 
 async def append_staff_case_message(

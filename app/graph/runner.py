@@ -1,12 +1,86 @@
 from pathlib import Path
 from typing import Any
+import uuid
 
 from langgraph.types import Command
 
 from app.graph.store import GraphDataStore, load_guest_shop_defaults
 from app.llm.service import OrderDeskLLM
+from app.schemas import Intent
 from app.whatsapp.burst import BurstBatch, BurstStore
 from app.whatsapp.client import WhatsAppClient
+
+_READ_ONLY_INTENTS = frozenset(
+    {
+        Intent.STOCK_OR_PRICE_QUERY,
+        Intent.ORDER_STATUS,
+        Intent.GREETING,
+    }
+)
+_NEW_TRANSACTION_INTENTS = frozenset(
+    {
+        Intent.NEW_ORDER,
+        Intent.MODIFY_ORDER,
+        Intent.CANCEL_ORDER,
+    }
+)
+
+
+def _fresh_turn_state(
+    *,
+    thread_id: str,
+    phone: str,
+    chat_id: str,
+    texts: list[str],
+    message_ids: list[str],
+    audios: list[dict[str, str]],
+    images: list[dict[str, str]],
+    received_iso: str,
+) -> dict[str, Any]:
+    """Explicitly clear per-turn/per-order fields so prior runs on the same thread never leak."""
+    return {
+        "thread_id": thread_id,
+        "phone": phone,
+        "chat_id": chat_id,
+        "messages": texts,
+        "message_ids": message_ids,
+        "audio_attachments": audios,
+        "image_attachments": images,
+        "received_at_iso": received_iso,
+        "intent": None,
+        "intent_reason": None,
+        "parsed_order": None,
+        "draft_id": None,
+        "draft_version": 0,
+        "sent_summary_version": None,
+        "expected_draft_version": None,
+        "confirm_is_stale": False,
+        "draft_lines": [],
+        "priced_draft": None,
+        "delivery_date": None,
+        "cutoff_moved": False,
+        "cutoff_note": None,
+        "notes": None,
+        "unreadable_parts": [],
+        "validation_issues": [],
+        "clarify_rounds": 0,
+        "pending_question": None,
+        "allowed_sku_ids": None,
+        "cancel_target_order_id": None,
+        "staff_queue_item_id": None,
+        "staff_decision": None,
+        "route_decision": None,
+        "reply_kind": None,
+        "reply_selected_sku_id": None,
+        "reply_choice_index": None,
+        "reply_correction_text": None,
+        "resume_event": None,
+        "reply_text": None,
+        "outcome": None,
+        "confirmed_order_id": None,
+        "staff_reason": None,
+        "error_detail": None,
+    }
 
 
 def _extract_pending_interrupt(snapshot: Any) -> dict[str, Any] | None:
@@ -78,15 +152,83 @@ class OrderDeskRunner:
         snapshot = await self._graph.aget_state(config)
         pending = _extract_pending_interrupt(snapshot)
 
-        # Case 1: Pending staff_review interrupt — append to case, notify shop, keep paused.
+        # Case 1: Pending staff_review interrupt — classify first so unrelated orders/queries
+        # are never trapped inside an open complaint or policy case.
         if pending is not None and pending.get("kind") == "staff_review":
             queue_item_id = pending.get("queue_item_id")
+            intent_result = await self._llm.classify_intent(
+                messages=texts,
+                current_draft=None,
+                pending_question=pending.get("summary"),
+            )
+            received_at = batch.items[-1].row.get("received_at")
+            received_iso = (
+                received_at.isoformat() if hasattr(received_at, "isoformat") else str(received_at)
+            )
+
+            # Case 1a: Read-only query — answer on an ephemeral thread, keeping staff_review paused.
+            if intent_result.intent in _READ_ONLY_INTENTS:
+                query_thread = f"qry-{shop_id}-{uuid.uuid4().hex[:8]}"
+                result = await self._graph.ainvoke(
+                    _fresh_turn_state(
+                        thread_id=query_thread,
+                        phone=batch.phone,
+                        chat_id=batch.chat_id,
+                        texts=texts,
+                        message_ids=message_ids,
+                        audios=audios,
+                        images=images,
+                        received_iso=received_iso,
+                    ),
+                    {"configurable": {"thread_id": query_thread}},
+                )
+                await self._burst_store.mark_batch_status(
+                    message_ids,
+                    status="processed",
+                    outcome=result.get("outcome"),
+                )
+                return result
+
+            # Case 1b: New order / modify / cancel — pin old thread on the staff case so staff
+            # can still resolve it, rotate shop_threads to a fresh thread, and proceed immediately.
+            if intent_result.intent in _NEW_TRANSACTION_INTENTS:
+                if queue_item_id is not None:
+                    await self._graph_store.pin_staff_case_thread(int(queue_item_id), thread_id)
+                await self._graph_store.close_thread(thread_id)
+                fresh_thread = await self._graph_store.get_or_open_thread_id(shop_id)
+                fresh_config = {"configurable": {"thread_id": fresh_thread}}
+                result = await self._graph.ainvoke(
+                    _fresh_turn_state(
+                        thread_id=fresh_thread,
+                        phone=batch.phone,
+                        chat_id=batch.chat_id,
+                        texts=texts,
+                        message_ids=message_ids,
+                        audios=audios,
+                        images=images,
+                        received_iso=received_iso,
+                    ),
+                    fresh_config,
+                )
+                if "__interrupt__" in result:
+                    kind = result["__interrupt__"][0].value.get("kind")
+                    status = "queued_for_staff" if kind == "staff_review" else "awaiting_reply"
+                else:
+                    status = "processed"
+                await self._burst_store.mark_batch_status(
+                    message_ids,
+                    status=status,
+                    outcome=result.get("outcome"),
+                )
+                return result
+
+            # Case 1c: Follow-up / complaint / other — append to open staff case and keep paused.
             for item in batch.items:
-                received_at = item.row.get("received_at")
-                received_iso = (
-                    received_at.isoformat()
-                    if hasattr(received_at, "isoformat")
-                    else str(received_at)
+                item_received = item.row.get("received_at")
+                item_received_iso = (
+                    item_received.isoformat()
+                    if hasattr(item_received, "isoformat")
+                    else str(item_received)
                 )
                 await self._graph_store.append_staff_followup(
                     queue_item_id=int(queue_item_id) if queue_item_id is not None else None,
@@ -95,10 +237,10 @@ class OrderDeskRunner:
                     message_id=str(item.row["message_id"]),
                     text=item.row.get("text"),
                     has_media=bool(item.media_base64 or item.row.get("has_media")),
-                    received_at_iso=received_iso,
+                    received_at_iso=item_received_iso,
                 )
             composed = await self._llm.compose_reply(
-                language="en",
+                language=intent_result.language,
                 goal="acknowledge_staff_still_checking_case",
                 facts={"queue_item_id": queue_item_id},
             )
@@ -130,21 +272,21 @@ class OrderDeskRunner:
             )
             return result
 
-        # Case 3: No pending interrupt — start a new run.
+        # Case 3: No pending interrupt — start a clean new run (resetting stale per-turn fields).
         received_at = batch.items[-1].row.get("received_at")
         received_iso = (
             received_at.isoformat() if hasattr(received_at, "isoformat") else str(received_at)
         )
-        initial_state: dict[str, Any] = {
-            "thread_id": thread_id,
-            "phone": batch.phone,
-            "chat_id": batch.chat_id,
-            "messages": texts,
-            "message_ids": message_ids,
-            "audio_attachments": audios,
-            "image_attachments": images,
-            "received_at_iso": received_iso,
-        }
+        initial_state = _fresh_turn_state(
+            thread_id=thread_id,
+            phone=batch.phone,
+            chat_id=batch.chat_id,
+            texts=texts,
+            message_ids=message_ids,
+            audios=audios,
+            images=images,
+            received_iso=received_iso,
+        )
         result = await self._graph.ainvoke(initial_state, config)
         if "__interrupt__" in result:
             kind = result["__interrupt__"][0].value.get("kind")

@@ -128,15 +128,20 @@ class FakeLLM:
         self,
         *,
         intent: IntentResult | None = None,
+        intents: list[IntentResult] | None = None,
         parsed_orders: list[ParsedOrder] | None = None,
         replies: list[ReplyInterpretation] | None = None,
     ) -> None:
         self._intent = intent or IntentResult(intent=Intent.NEW_ORDER, language="en", reason="order")
+        self._intents = list(intents or [])
         self._parsed_orders = list(parsed_orders or [])
         self._replies = list(replies or [])
         self.compose_goals: list[str] = []
+        self.compose_facts: list[dict[str, Any]] = []
 
     async def classify_intent(self, **kwargs: Any) -> IntentResult:
+        if self._intents:
+            return self._intents.pop(0)
         return self._intent
 
     async def parse_order(self, **kwargs: Any) -> ParsedOrder:
@@ -147,6 +152,7 @@ class FakeLLM:
 
     async def compose_reply(self, *, language: str, goal: str, facts: dict[str, Any]) -> ComposedReply:
         self.compose_goals.append(goal)
+        self.compose_facts.append(dict(facts))
         return ComposedReply(text=f"[{goal}] v={facts.get('draft_version', '')}".strip(), language=language)
 
 
@@ -191,6 +197,17 @@ class InMemoryGraphStore:
         if shop_id not in self.threads:
             self.threads[shop_id] = f"ord-{shop_id}-{uuid.uuid4().hex[:8]}"
         return self.threads[shop_id]
+
+    async def close_thread(self, thread_id: str) -> None:
+        for shop_id, active_tid in list(self.threads.items()):
+            if active_tid == thread_id:
+                del self.threads[shop_id]
+
+    async def pin_staff_case_thread(self, queue_item_id: int, thread_id: str) -> None:
+        for item in self.staff_queue:
+            if item["id"] == queue_item_id:
+                item.setdefault("details", {})["thread_id"] = thread_id
+                return
 
     async def load_catalogue(self) -> list[dict[str, Any]]:
         return list(self.products.values())
@@ -304,7 +321,7 @@ class InMemoryGraphStore:
         message_id: str | None,
     ) -> dict[str, Any] | None:
         order = self.orders.get(order_id)
-        if not order:
+        if not order or order["status"] in {"dispatched", "cancelled"}:
             return None
         order["status"] = "cancelled"
         self.cancelled.append(order_id)

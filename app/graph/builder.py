@@ -444,6 +444,16 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
     # --- Interrupt 2: shop_confirm (send strictly BEFORE interrupt, version-tracked) ---
     async def prepare_confirm(state: OrderDeskState) -> dict[str, Any]:
         draft = state.get("priced_draft") or {}
+        catalogue_by_sku = {str(p["sku_id"]): p for p in (state.get("catalogue") or [])}
+        enriched_lines = [
+            {
+                **line,
+                "brand": str(catalogue_by_sku.get(str(line.get("sku_id")), {}).get("brand", "")),
+                "pack_size": str(catalogue_by_sku.get(str(line.get("sku_id")), {}).get("pack_size", "")),
+            }
+            for line in (draft.get("lines") or [])
+        ]
+        enriched_draft = {**draft, "lines": enriched_lines}
         current_version = max(1, int(state.get("draft_version", 1)))
         await _persist_draft_snapshot(deps, state, status="awaiting_confirmation")
         composed = await deps.llm.compose_reply(
@@ -452,7 +462,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             facts={
                 "draft_id": state.get("draft_id"),
                 "draft_version": current_version,
-                "order": draft,
+                "order": enriched_draft,
                 "delivery_date": state.get("delivery_date"),
                 "cutoff_moved": bool(state.get("cutoff_moved")),
                 "cutoff_note": state.get("cutoff_note"),
@@ -544,11 +554,25 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
                 "outcome": "staff_queue",
             }
 
+        catalogue_by_sku = {str(p["sku_id"]): p for p in (state.get("catalogue") or [])}
+        confirmed_lines = [
+            {
+                "sku_id": line.get("sku_id"),
+                "brand": str(catalogue_by_sku.get(str(line.get("sku_id")), {}).get("brand", "")),
+                "product_name": line.get("product_name"),
+                "pack_size": str(catalogue_by_sku.get(str(line.get("sku_id")), {}).get("pack_size", "")),
+                "quantity": line.get("quantity"),
+                "unit": line.get("unit"),
+                "line_total": str(line.get("line_total")),
+            }
+            for line in lines
+        ]
         composed = await deps.llm.compose_reply(
             language=state.get("language") or "en",
             goal="order_confirmed_receipt",
             facts={
                 "order_id": order_row["order_id"],
+                "lines": confirmed_lines,
                 "currency": order_row["currency"],
                 "subtotal": str(order_row["subtotal"]),
                 "tax_total": str(order_row["tax_total"]),
@@ -657,17 +681,27 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         order_id = str(state["cancel_target_order_id"])
         shop_id = str(state["shop_id"])
         msg_ids = state.get("message_ids") or []
-        await deps.store.cancel_order(
+        cancelled = await deps.store.cancel_order(
             order_id,
             actor_id=shop_id,
             message_id=msg_ids[0] if msg_ids else None,
         )
+        if cancelled is None:
+            return {
+                "staff_reason": "change_after_dispatch",
+                "error_detail": (
+                    f"Order {order_id} could not be cancelled (already dispatched or cancelled); "
+                    "escalated to staff."
+                ),
+                "outcome": "staff_queue",
+            }
         composed = await deps.llm.compose_reply(
             language=state.get("language") or "en",
             goal="order_cancelled_confirmation",
             facts={"order_id": order_id},
         )
         return {
+            "staff_reason": None,
             "reply_text": composed.text,
             "outcome": "cancelled_order",
         }
@@ -687,9 +721,15 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
     async def answer_from_db(state: OrderDeskState) -> dict[str, Any]:
         intent = state.get("intent") or Intent.OTHER.value
         policies = load_policies(deps.data_dir)
+        now_local = deps.now_fn().astimezone(deps.settings.tzinfo)
+        shop = state.get("shop") or {}
         facts: dict[str, Any] = {
             "intent": intent,
-            "shop_name": (state.get("shop") or {}).get("shop_name"),
+            "shop_name": shop.get("shop_name"),
+            "order_cutoff_time": deps.settings.order_cutoff_time.isoformat(timespec="minutes"),
+            "timezone": deps.settings.timezone,
+            "today_iso": now_local.date().isoformat(),
+            "current_local_time": now_local.time().isoformat(timespec="minutes"),
             "recent_orders": state.get("recent_orders") or [],
             "catalogue": state.get("catalogue") or [],
             "policies": policies,
@@ -719,6 +759,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             reason_code=reason_code,
             summary=summary,
             details={
+                "thread_id": state.get("thread_id"),
                 "intent": state.get("intent"),
                 "draft_version": int(state.get("draft_version", 0)),
                 "issues": state.get("validation_issues") or [],
@@ -838,6 +879,9 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             return "keep_order_reply"
         return "prepare_staff_review"
 
+    def route_after_execute_cancel(state: OrderDeskState) -> str:
+        return "prepare_staff_review" if state.get("staff_reason") == "change_after_dispatch" else "send_reply"
+
     def route_after_staff_decision(state: OrderDeskState) -> str:
         raw = state.get("staff_decision") or {}
         action = raw.get("action")
@@ -951,7 +995,11 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             "prepare_staff_review": "prepare_staff_review",
         },
     )
-    builder.add_edge("execute_cancel", "send_reply")
+    builder.add_conditional_edges(
+        "execute_cancel",
+        route_after_execute_cancel,
+        {"prepare_staff_review": "prepare_staff_review", "send_reply": "send_reply"},
+    )
     builder.add_edge("keep_order_reply", "send_reply")
 
     builder.add_edge("prepare_staff_review", "staff_review")

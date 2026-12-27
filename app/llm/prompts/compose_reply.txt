@@ -6,4 +6,5 @@ Use ONLY the authoritative `facts` JSON and `goal` provided by the backend syste
 STYLE:
 - Write in the target `language` requested.
 - Keep it short, practical, and easy to read on WhatsApp (plain text, concise lines, no unnecessary fluff).
+- When presenting an order summary or confirmation receipt, always include each line's `brand`, `product_name`, `pack_size`, `quantity`, `unit`, and `line_total` when present in `facts`, along with `subtotal`, `tax_total`, `grand_total` (using the exact `currency` code from `facts`), and `delivery_date`.
 - Return `ComposedReply` with `text` and `language`.

@@ -10,6 +10,7 @@ from psycopg_pool import AsyncConnectionPool
 from app.db.repository import (
     append_staff_case_message,
     cancel_order_with_event,
+    close_shop_thread,
     enqueue_staff_item,
     ensure_shop_for_phone as db_ensure_shop_for_phone,
     find_latest_cancellable_order,
@@ -23,6 +24,7 @@ from app.db.repository import (
     list_unanswered_drafts,
     resolve_staff_queue_item,
     save_confirmed_order_idempotent,
+    set_staff_case_thread_id,
     upsert_order_draft,
 )
 from app.graph.threads import get_or_open_thread
@@ -40,6 +42,10 @@ class GraphDataStore(Protocol):
     ) -> dict[str, Any]: ...
 
     async def get_or_open_thread_id(self, shop_id: str) -> str: ...
+
+    async def close_thread(self, thread_id: str) -> None: ...
+
+    async def pin_staff_case_thread(self, queue_item_id: int, thread_id: str) -> None: ...
 
     async def load_catalogue(self) -> list[dict[str, Any]]: ...
 
@@ -165,6 +171,16 @@ class PostgresGraphDataStore:
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 return await get_or_open_thread(conn, shop_id)
+
+    async def close_thread(self, thread_id: str) -> None:
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                await close_shop_thread(conn, thread_id)
+
+    async def pin_staff_case_thread(self, queue_item_id: int, thread_id: str) -> None:
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                await set_staff_case_thread_id(conn, queue_item_id, thread_id)
 
     async def load_catalogue(self) -> list[dict[str, Any]]:
         async with self._pool.connection() as conn:

@@ -363,3 +363,164 @@ async def test_restart_app_between_question_and_answer_neon() -> None:
             await conn.execute("DELETE FROM checkpoints WHERE thread_id = %s", (thread_id,))
     finally:
         await pool2.close()
+
+
+async def test_pending_staff_review_does_not_trap_query_or_new_order() -> None:
+    store = InMemoryGraphStore()
+    burst_store = InMemoryWebhookAndBurstStore()
+    wa = FakeWhatsApp()
+    llm = FakeLLM(
+        intents=[
+            # Turn 1: policy/other -> opens staff_review #1 on T1
+            IntentResult(intent=Intent.OTHER, language="en", reason="unhandled inquiry"),
+            # Turn 2: runner check for read-only stock query
+            IntentResult(intent=Intent.STOCK_OR_PRICE_QUERY, language="en", reason="stock"),
+            # Turn 2: graph classify_intent inside ephemeral query thread
+            IntentResult(intent=Intent.STOCK_OR_PRICE_QUERY, language="en", reason="stock"),
+            # Turn 3: runner check for new order -> rotates shop_threads off T1
+            IntentResult(intent=Intent.NEW_ORDER, language="en", reason="new order"),
+            # Turn 3: graph classify_intent on fresh thread T2
+            IntentResult(intent=Intent.NEW_ORDER, language="en", reason="new order"),
+        ],
+        parsed_orders=[
+            ParsedOrder(lines=[ParsedLine(raw_phrase="2 cola", sku_id="COLA-300", quantity=2, unit="case")])
+        ],
+        replies=[ReplyInterpretation(kind=ReplyKind.YES, language="en", reason="confirmed")],
+    )
+    graph = build_order_desk_graph(
+        GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(), now_fn=lambda: UTC_NOW),
+        checkpointer=MemorySaver(),
+    )
+    runner = OrderDeskRunner(graph=graph, graph_store=store, burst_store=burst_store, llm=llm, whatsapp=wa)
+
+    # Turn 1: Escalates to staff_review #1 and stores thread_id in details
+    burst_store.messages["MT-1"] = {"status": "processing"}
+    paused = await runner.handle_batch(_batch("MT-1", "can I get a custom rebate?"))
+    assert paused["__interrupt__"][0].value["kind"] == "staff_review"
+    old_thread = store.threads["SHP-001"]
+    assert store.staff_queue[0]["details"]["thread_id"] == old_thread
+
+    # Turn 2: Stock query is answered immediately without appending to staff_queue #1
+    burst_store.messages["MT-2"] = {"status": "processing"}
+    q_res = await runner.handle_batch(_batch("MT-2", "do you have classic cola?"))
+    assert q_res["outcome"] == "answered_question"
+    assert "followup_messages" not in store.staff_queue[0]["details"]
+    query_facts = llm.compose_facts[-1]
+    assert query_facts["order_cutoff_time"] == "17:00"
+    assert query_facts["timezone"] == "Asia/Kolkata"
+
+    # Turn 3: New order rotates to a fresh thread, includes brand & pack_size, and confirms cleanly
+    burst_store.messages["MT-3"] = {"status": "processing"}
+    o_paused = await runner.handle_batch(_batch("MT-3", "send 2 cases SolSpark Classic Cola 300ml cans"))
+    assert o_paused["__interrupt__"][0].value["kind"] == "shop_confirm"
+    new_thread = store.threads["SHP-001"]
+    assert new_thread != old_thread
+    assert store.staff_queue[0]["details"]["thread_id"] == old_thread
+    confirm_line = llm.compose_facts[-1]["order"]["lines"][0]
+    assert confirm_line["brand"] == "SolSpark"
+    assert confirm_line["pack_size"] == "300ml x 24 cans"
+
+    burst_store.messages["MT-4"] = {"status": "processing"}
+    o_done = await runner.handle_batch(_batch("MT-4", "yes"))
+    assert o_done["outcome"] == "confirmed_order"
+    assert store.products["COLA-300"]["stock"] == 18
+
+    # Old staff case #1 is still independently resumable via its pinned thread_id
+    decision = StaffDecision(
+        queue_item_id=1,
+        action=StaffDecisionAction.REPLY,
+        decided_by="ops_1",
+        reply_text="Rebate denied; catalog pricing applies.",
+        decided_at=UTC_NOW,
+    )
+    resolved = await graph.ainvoke(
+        Command(resume=decision.model_dump(mode="json")),
+        {"configurable": {"thread_id": old_thread}},
+    )
+    assert resolved["outcome"] == "answered_question"
+    assert store.staff_queue[0]["status"] == "resolved"
+
+
+async def test_sequential_runs_on_same_thread_reset_stale_state() -> None:
+    store = InMemoryGraphStore()
+    burst_store = InMemoryWebhookAndBurstStore()
+    wa = FakeWhatsApp()
+    llm = FakeLLM(
+        intents=[
+            IntentResult(intent=Intent.NEW_ORDER, language="en", reason="first order"),
+            IntentResult(intent=Intent.NEW_ORDER, language="en", reason="second order"),
+        ],
+        parsed_orders=[
+            ParsedOrder(lines=[ParsedLine(raw_phrase="2 cola", sku_id="COLA-300", quantity=2, unit="case")]),
+            ParsedOrder(lines=[ParsedLine(raw_phrase="1 cola", sku_id="COLA-750", quantity=1, unit="case")]),
+        ],
+        replies=[
+            ReplyInterpretation(kind=ReplyKind.NO, language="en", reason="cancel draft"),
+            ReplyInterpretation(kind=ReplyKind.YES, language="en", reason="confirm second"),
+        ],
+    )
+    graph = build_order_desk_graph(
+        GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(), now_fn=lambda: UTC_NOW),
+        checkpointer=MemorySaver(),
+    )
+    runner = OrderDeskRunner(graph=graph, graph_store=store, burst_store=burst_store, llm=llm, whatsapp=wa)
+
+    burst_store.messages["MS-1"] = {"status": "processing"}
+    await runner.handle_batch(_batch("MS-1", "2 cola 300ml"))
+    burst_store.messages["MS-2"] = {"status": "processing"}
+    cancelled = await runner.handle_batch(_batch("MS-2", "no cancel"))
+    assert cancelled["outcome"] == "cancelled_order"
+
+    # Second order on SAME thread must start at draft_version=1 with ONLY COLA-750 (no stale COLA-300!).
+    burst_store.messages["MS-3"] = {"status": "processing"}
+    paused2 = await runner.handle_batch(_batch("MS-3", "1 cola 750ml"))
+    assert paused2["__interrupt__"][0].value["draft_version"] == 1
+    assert [line["sku_id"] for line in paused2["priced_draft"]["lines"]] == ["COLA-750"]
+
+    burst_store.messages["MS-4"] = {"status": "processing"}
+    done2 = await runner.handle_batch(_batch("MS-4", "yes"))
+    assert done2["outcome"] == "confirmed_order"
+    assert store.products["COLA-300"]["stock"] == 20
+    assert store.products["COLA-750"]["stock"] == 9
+
+
+async def test_execute_cancel_refuses_when_dispatched_mid_confirm() -> None:
+    store = InMemoryGraphStore()
+    store.orders["ORD-RACE-1"] = {
+        "order_id": "ORD-RACE-1",
+        "shop_id": "SHP-001",
+        "status": "confirmed",
+        "currency": "INR",
+    }
+    wa = FakeWhatsApp()
+    llm = FakeLLM(
+        intent=IntentResult(intent=Intent.CANCEL_ORDER, language="en", reason="cancel"),
+        replies=[ReplyInterpretation(kind=ReplyKind.YES, language="en", reason="yes cancel")],
+    )
+    graph = build_order_desk_graph(
+        GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(), now_fn=lambda: UTC_NOW),
+        checkpointer=MemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "thr-race-1"}}
+    paused = await graph.ainvoke(
+        {
+            "thread_id": "thr-race-1",
+            "phone": "+910000000001",
+            "chat_id": "910000000001@s.whatsapp.net",
+            "messages": ["cancel my order"],
+            "message_ids": ["MR-C1"],
+            "audio_attachments": [],
+            "image_attachments": [],
+            "received_at_iso": UTC_NOW.isoformat(),
+        },
+        config,
+    )
+    assert paused["__interrupt__"][0].value["kind"] == "confirm_cancel"
+
+    # Staff dispatches the order before shop replies "yes".
+    store.orders["ORD-RACE-1"]["status"] = "dispatched"
+    res = await graph.ainvoke(Command(resume={"text": "yes", "messages": ["yes"]}), config)
+    assert res["__interrupt__"][0].value["kind"] == "staff_review"
+    assert res["__interrupt__"][0].value["reason_code"] == "change_after_dispatch"
+    assert store.orders["ORD-RACE-1"]["status"] == "dispatched"
+    assert "ORD-RACE-1" not in store.cancelled
