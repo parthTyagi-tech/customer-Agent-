@@ -32,6 +32,7 @@ from app.schemas import (
     RouterLane,
     ShopConfirmInterruptPayload,
     StaffReviewInterruptPayload,
+    StoreInfoKind,
     ValidationIssueCode,
 )
 
@@ -953,3 +954,79 @@ async def test_voice_note_routes_and_preserves_transcript_across_lanes() -> None
     assert res["__interrupt__"][0].value["kind"] == "shop_confirm"
     assert res["messages"] == ["two orange drinks of 12 tetra packs please"]
     assert res["audio_attachments"] == []
+
+
+async def test_menu_returns_all_active_skus_language_switch_and_clarify_image_preserved() -> None:
+    import base64
+
+    store = InMemoryGraphStore()
+    wa = FakeWhatsApp()
+    img_b64 = base64.b64encode(b"fake-order-list-jpeg").decode("ascii")
+    llm = FakeLLM(
+        routes=[
+            RouterDecision(
+                lane=RouterLane.GREETING_AND_STORE_INFO,
+                store_info_kind=StoreInfoKind.MENU,
+                guardrail_reason=GuardrailReason.NONE,
+                language="en",
+                reason="requested whole menu",
+            ),
+            RouterDecision(
+                lane=RouterLane.GREETING_AND_STORE_INFO,
+                store_info_kind=StoreInfoKind.LANGUAGE_SWITCH,
+                guardrail_reason=GuardrailReason.NONE,
+                language="en",
+                reason="asked to speak in English",
+            ),
+        ],
+        intents=[IntentResult(intent=Intent.NEW_ORDER, language="en", reason="order")],
+        parsed_orders=[
+            ParsedOrder(lines=[ParsedLine(raw_phrase="cola", sku_id=None, candidate_sku_ids=["COLA-300", "COLA-750"], quantity=2, unit="case", issue=LineIssueCode.AMBIGUOUS_SKU)]),
+            ParsedOrder(lines=[ParsedLine(raw_phrase="2 cola 300ml", sku_id="COLA-300", quantity=2, unit="case")]),
+        ],
+        replies=[
+            ReplyInterpretation(kind=ReplyKind.NEW_REQUEST, language="en", transcript="2 SolSpark Classic Cola 300ml", reason="sent order photo"),
+        ],
+    )
+    graph = build_order_desk_graph(
+        GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(), now_fn=lambda: datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc)),
+        checkpointer=MemorySaver(),
+    )
+
+    # 1. Full menu deterministically includes ALL active catalog SKUs (no truncation, no stock leak)
+    r_menu = await graph.ainvoke(
+        _base_state(thread_id="thr-menu-1", messages=["give me whole menu"]),
+        {"configurable": {"thread_id": "thr-menu-1"}},
+    )
+    assert r_menu["outcome"] == "answered_question"
+    assert llm.compose_goals[-1] == "menu_intro_line"
+    assert "Classic Cola (300ml x 24 cans)" in wa.sent[-1][1]
+    assert "Classic Cola (750ml x 12 bottles)" in wa.sent[-1][1]
+    assert "Stock" not in wa.sent[-1][1]
+
+    # 2. Language switch uses dedicated concise goal (no welcome dump or prices)
+    r_lang = await graph.ainvoke(
+        _base_state(thread_id="thr-lang-1", messages=["speak in english please"]),
+        {"configurable": {"thread_id": "thr-lang-1"}},
+    )
+    assert r_lang["outcome"] == "answered_question"
+    assert llm.compose_goals[-1] == "confirm_language_switch"
+    assert llm.compose_facts[-1] == {"requested_language": "en"}
+
+    # 3. Photo sent during clarify pause is NOT dropped and flows cleanly into parse_order
+    cfg = {"configurable": {"thread_id": "thr-clarify-img"}}
+    paused = await graph.ainvoke(_base_state(thread_id="thr-clarify-img", messages=["2 cola"]), cfg)
+    assert paused["__interrupt__"][0].value["kind"] == "clarify"
+
+    resumed = await graph.ainvoke(
+        Command(
+            resume={
+                "messages": [],
+                "image_attachments": [{"base64": img_b64, "mime_type": "image/jpeg"}],
+            }
+        ),
+        cfg,
+    )
+    assert resumed["__interrupt__"][0].value["kind"] == "shop_confirm"
+    assert resumed["image_attachments"] == []
+    assert resumed["language"] == "en"

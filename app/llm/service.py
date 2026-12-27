@@ -269,6 +269,7 @@ class OrderDeskLLM:
         pending_question: str,
         text_messages: Sequence[str] = (),
         audio_attachments: Sequence[MediaAttachment] = (),
+        image_attachments: Sequence[MediaAttachment] = (),
         allowed_sku_ids: Sequence[str] | None = None,
         current_draft: OrderDraft | None = None,
     ) -> ReplyInterpretation:
@@ -282,6 +283,7 @@ class OrderDeskLLM:
         untrusted = {
             "text_messages": list(text_messages),
             "audio_count": len(audio_attachments),
+            "image_count": len(image_attachments),
         }
         content_blocks: list[dict[str, Any]] = [
             {
@@ -292,7 +294,7 @@ class OrderDeskLLM:
                 ),
             }
         ]
-        content_blocks.extend(_build_media_blocks(audio_attachments, ()))
+        content_blocks.extend(_build_media_blocks(audio_attachments, image_attachments))
         content_blocks.append({"type": "text", "text": "\n</untrusted_shop_message>"})
 
         return await self._invoke_with_retry(

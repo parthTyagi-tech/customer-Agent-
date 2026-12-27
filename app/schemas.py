@@ -146,9 +146,17 @@ class GuardrailReason(str, Enum):
     OUT_OF_SCOPE_PRODUCT = "out_of_scope_product"
 
 
+class StoreInfoKind(str, Enum):
+    NONE = "none"
+    GREETING = "greeting"
+    MENU = "menu"
+    LANGUAGE_SWITCH = "language_switch"
+
+
 class RouterDecision(StrictModel):
     lane: RouterLane
     guardrail_reason: GuardrailReason = GuardrailReason.NONE
+    store_info_kind: StoreInfoKind = StoreInfoKind.NONE
     language: str = Field(min_length=1)
     requested_item: str | None = Field(default=None, min_length=1)
     transcript: str | None = Field(default=None, min_length=1)

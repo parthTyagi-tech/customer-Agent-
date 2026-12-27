@@ -20,6 +20,7 @@ class OrderDeskState(TypedDict, total=False):
 
     language: str
     router_lane: str | None
+    store_info_kind: str | None
     guardrail_reason: str | None
     guardrail_item: str | None
     pre_routed_decision: dict[str, Any] | None

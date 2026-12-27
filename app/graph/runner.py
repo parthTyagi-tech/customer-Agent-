@@ -7,7 +7,7 @@ from langgraph.types import Command
 from app.graph.builder import _build_catalogue_overview, _decode_attachments
 from app.graph.store import GraphDataStore, load_guest_shop_defaults, load_policies
 from app.llm.service import OrderDeskLLM
-from app.schemas import Intent, RouterLane
+from app.schemas import Intent, RouterLane, StoreInfoKind
 from app.whatsapp.burst import BurstBatch, BurstStore
 from app.whatsapp.client import WhatsAppClient
 
@@ -49,6 +49,7 @@ def _fresh_turn_state(
         "image_attachments": images,
         "received_at_iso": received_iso,
         "router_lane": None,
+        "store_info_kind": None,
         "guardrail_reason": None,
         "guardrail_item": None,
         "pre_routed_decision": None,
@@ -237,6 +238,8 @@ class OrderDeskRunner:
                         pre_routed=route.model_dump(mode="json"),
                     )
                 if route.lane == RouterLane.GREETING_AND_STORE_INFO:
+                    if route.store_info_kind == StoreInfoKind.LANGUAGE_SWITCH:
+                        await self._graph.aupdate_state(config, {"language": route.language})
                     return await self._run_ephemeral_lane(
                         prefix="info",
                         shop_id=shop_id,
@@ -387,6 +390,8 @@ class OrderDeskRunner:
                         pre_routed=route.model_dump(mode="json"),
                     )
                 if route.lane == RouterLane.GREETING_AND_STORE_INFO:
+                    if route.store_info_kind == StoreInfoKind.LANGUAGE_SWITCH:
+                        await self._graph.aupdate_state(config, {"language": route.language})
                     return await self._run_ephemeral_lane(
                         prefix="info",
                         shop_id=shop_id,

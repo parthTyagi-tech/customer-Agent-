@@ -30,6 +30,7 @@ from app.schemas import (
     StaffDecision,
     StaffDecisionAction,
     StaffReviewInterruptPayload,
+    StoreInfoKind,
 )
 from app.whatsapp.client import WhatsAppClient
 
@@ -79,17 +80,26 @@ def _serialize_db_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
 
 def _extract_resume_inputs(
     resume_event: dict[str, Any] | None,
-) -> tuple[list[str], list[MediaAttachment]]:
+) -> tuple[
+    list[str],
+    list[MediaAttachment],
+    list[MediaAttachment],
+    list[dict[str, str]],
+    list[dict[str, str]],
+]:
     if not resume_event:
-        return [], []
+        return [], [], [], [], []
     texts: list[str] = []
     for item in resume_event.get("messages") or []:
         if isinstance(item, str) and item.strip():
             texts.append(item.strip())
     if not texts and isinstance(resume_event.get("text"), str) and resume_event["text"].strip():
         texts.append(resume_event["text"].strip())
-    audios = _decode_attachments(resume_event.get("audio_attachments"))
-    return texts, audios
+    raw_audios = list(resume_event.get("audio_attachments") or [])
+    raw_images = list(resume_event.get("image_attachments") or [])
+    audios = _decode_attachments(raw_audios)
+    images = _decode_attachments(raw_images)
+    return texts, audios, images, raw_audios, raw_images
 
 
 def _draft_from_state(state: OrderDeskState) -> OrderDraft | None:
@@ -104,11 +114,31 @@ def _merge_lines(
     incoming_lines: list[dict[str, Any]],
     *,
     is_modify: bool,
+    replace_unresolved: bool = False,
 ) -> list[dict[str, Any]]:
     if not is_modify or not existing_lines:
         return list(incoming_lines)
 
-    merged: list[dict[str, Any]] = [dict(line) for line in existing_lines]
+    incoming_skus = {
+        str(line["sku_id"])
+        for line in incoming_lines
+        if line.get("sku_id") is not None
+    }
+    all_incoming_resolved = bool(incoming_lines) and all(
+        line.get("sku_id") is not None for line in incoming_lines
+    )
+
+    merged: list[dict[str, Any]] = []
+    for line in existing_lines:
+        if line.get("sku_id") is None and incoming_skus:
+            candidates = {str(c) for c in (line.get("candidate_sku_ids") or [])}
+            if (candidates and (candidates & incoming_skus)) or (
+                replace_unresolved and all_incoming_resolved
+            ):
+                # Drop superseded unresolved clarify line once the shop supplies a clear SKU or order photo.
+                continue
+        merged.append(dict(line))
+
     index_by_sku = {
         str(line["sku_id"]): idx
         for idx, line in enumerate(merged)
@@ -241,6 +271,28 @@ def _build_catalogue_options(catalogue: list[dict[str, Any]]) -> list[dict[str, 
     ]
 
 
+def _format_full_menu_text(catalogue: list[dict[str, Any]]) -> str:
+    """Deterministically format every active catalog SKU grouped by brand (no stock counts)."""
+    by_brand: dict[str, list[dict[str, Any]]] = {}
+    for item in catalogue:
+        if not item.get("is_active", True):
+            continue
+        brand = str(item.get("brand", "")).strip() or "Other"
+        by_brand.setdefault(brand, []).append(item)
+
+    sections: list[str] = []
+    for brand in sorted(by_brand.keys()):
+        lines = [f"*{brand}*"]
+        for item in by_brand[brand]:
+            name = str(item.get("name", "")).strip()
+            pack = str(item.get("pack_size", "")).strip()
+            price = str(item.get("price", "")).strip()
+            currency = str(item.get("currency", "")).strip()
+            lines.append(f"- {name} ({pack}) — {currency} {price}")
+        sections.append("\n".join(lines))
+    return "\n\n".join(sections)
+
+
 def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
     """Build and compile the versioned HITL WhatsApp Order Desk LangGraph StateGraph."""
 
@@ -286,6 +338,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             return {
                 "messages": updated_messages,
                 "router_lane": decision.lane.value,
+                "store_info_kind": decision.store_info_kind.value,
                 "guardrail_reason": decision.guardrail_reason.value,
                 "guardrail_item": decision.requested_item,
                 "language": decision.language,
@@ -307,18 +360,53 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         return {
             "messages": updated_messages,
             "router_lane": decision.lane.value,
+            "store_info_kind": decision.store_info_kind.value,
             "guardrail_reason": decision.guardrail_reason.value,
             "guardrail_item": decision.requested_item,
             "language": decision.language,
         }
 
-    # --- Lane 2: Greetings & general store info ("what do you sell?" / "give me options") ---
+    # --- Lane 2: Greetings, full catalog menu & language switch ---
     async def handle_greeting_and_info(state: OrderDeskState) -> dict[str, Any]:
         catalogue = state.get("catalogue") or []
         categories, brands = _distinct_categories_and_brands(catalogue)
         shop = state.get("shop") or {}
+        kind = state.get("store_info_kind") or StoreInfoKind.GREETING.value
+        language = state.get("language") or "en"
+
+        if kind == StoreInfoKind.LANGUAGE_SWITCH.value:
+            composed = await deps.llm.compose_reply(
+                language=language,
+                goal="confirm_language_switch",
+                facts={"requested_language": language},
+            )
+            return {
+                "reply_text": composed.text,
+                "audio_attachments": [],
+                "image_attachments": [],
+                "outcome": "answered_question",
+            }
+
+        if kind == StoreInfoKind.MENU.value:
+            intro = await deps.llm.compose_reply(
+                language=language,
+                goal="menu_intro_line",
+                facts={
+                    "brand_count": len(brands),
+                    "sku_count": sum(1 for item in catalogue if item.get("is_active", True)),
+                },
+            )
+            menu_body = _format_full_menu_text(catalogue)
+            full_text = f"{intro.text.strip()}\n\n{menu_body}".strip() if menu_body else intro.text
+            return {
+                "reply_text": full_text,
+                "audio_attachments": [],
+                "image_attachments": [],
+                "outcome": "answered_question",
+            }
+
         composed = await deps.llm.compose_reply(
-            language=state.get("language") or "en",
+            language=language,
             goal="greet_and_explain_store_offerings",
             facts={
                 "shop_name": shop.get("shop_name"),
@@ -468,14 +556,25 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             else:
                 valid_incoming.append(line)
 
+        reply_kind = state.get("reply_kind")
         is_modify = state.get("intent") == Intent.MODIFY_ORDER.value or bool(existing)
-        merged = _merge_lines(existing, valid_incoming, is_modify=is_modify)
+        replace_unresolved = reply_kind in {
+            ReplyKind.CORRECTION.value,
+            ReplyKind.NEW_REQUEST.value,
+        }
+        merged = _merge_lines(
+            existing,
+            valid_incoming,
+            is_modify=is_modify,
+            replace_unresolved=replace_unresolved,
+        )
         if rejected_not_carried and not valid_incoming:
             # Keep existing valid draft untouched & don't bump draft_version when only unsupported items arrived.
             return {
                 "draft_id": draft_id if existing else state.get("draft_id"),
                 "draft_lines": existing,
                 "not_carried_items": rejected_not_carried,
+                "reply_kind": None,
             }
         return {
             "draft_id": draft_id,
@@ -484,6 +583,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             "confirm_is_stale": False,
             "draft_lines": merged,
             "not_carried_items": rejected_not_carried,
+            "reply_kind": None,
         }
 
     # --- Deterministic validation ---
@@ -623,19 +723,25 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         return {"resume_event": resume_payload}
 
     async def interpret_clarify_reply(state: OrderDeskState) -> dict[str, Any]:
-        texts, audios = _extract_resume_inputs(state.get("resume_event"))
+        texts, audios, images, raw_audios, raw_images = _extract_resume_inputs(
+            state.get("resume_event")
+        )
         reply = await deps.llm.interpret_reply(
             pending_question=state.get("pending_question") or "",
             text_messages=texts,
             audio_attachments=audios,
+            image_attachments=images,
             allowed_sku_ids=state.get("allowed_sku_ids"),
             current_draft=_draft_from_state(state),
         )
+        keep_media = reply.kind in {ReplyKind.CORRECTION, ReplyKind.NEW_REQUEST}
         return {
             "reply_kind": reply.kind.value,
             "reply_selected_sku_id": reply.selected_sku_id,
             "reply_choice_index": reply.choice_index,
             "reply_correction_text": reply.correction_text or (" ".join(texts) if texts else reply.transcript),
+            "audio_attachments": raw_audios if keep_media else [],
+            "image_attachments": raw_images if keep_media else [],
             "language": reply.language,
             "pending_question": None,
             "resume_event": None,
@@ -699,7 +805,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
 
     async def interpret_confirm_reply(state: OrderDeskState) -> dict[str, Any]:
         resume_event = state.get("resume_event") or {}
-        texts, audios = _extract_resume_inputs(resume_event)
+        texts, audios, images, raw_audios, raw_images = _extract_resume_inputs(resume_event)
         expected_version = resume_event.get("expected_draft_version")
         sent_version = state.get("sent_summary_version")
         current_version = int(state.get("draft_version", 0))
@@ -708,6 +814,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             pending_question=state.get("pending_question") or "",
             text_messages=texts,
             audio_attachments=audios,
+            image_attachments=images,
             current_draft=_draft_from_state(state),
         )
 
@@ -718,9 +825,12 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             elif expected_version is not None and int(expected_version) != sent_version:
                 is_stale = True
 
+        keep_media = reply.kind in {ReplyKind.CORRECTION, ReplyKind.NEW_REQUEST}
         return {
             "reply_kind": reply.kind.value,
             "reply_correction_text": reply.correction_text or (" ".join(texts) if texts else reply.transcript),
+            "audio_attachments": raw_audios if keep_media else [],
+            "image_attachments": raw_images if keep_media else [],
             "expected_draft_version": int(expected_version) if expected_version is not None else None,
             "confirm_is_stale": is_stale,
             "language": reply.language,
@@ -870,15 +980,18 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         return {"resume_event": resume_payload}
 
     async def interpret_cancel_reply(state: OrderDeskState) -> dict[str, Any]:
-        texts, audios = _extract_resume_inputs(state.get("resume_event"))
+        texts, audios, images, _, _ = _extract_resume_inputs(state.get("resume_event"))
         reply = await deps.llm.interpret_reply(
             pending_question=state.get("pending_question") or "",
             text_messages=texts,
             audio_attachments=audios,
+            image_attachments=images,
         )
         return {
             "reply_kind": reply.kind.value,
             "language": reply.language,
+            "audio_attachments": [],
+            "image_attachments": [],
             "pending_question": None,
             "resume_event": None,
             "staff_reason": "unclear_cancel_reply" if reply.kind == ReplyKind.UNCLEAR else None,
