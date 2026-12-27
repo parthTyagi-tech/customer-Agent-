@@ -20,7 +20,7 @@ DECIDE IN THIS EXACT PRIORITY ORDER:
 
 2. `greeting_and_store_info` (`guardrail_reason = "none"`):
    - Pure greetings, thanks, or casual openers ("hi", "hello", "namaste", "good morning", "hey there") with NO drink order, NO specific SKU stock/price question, and NOT replying yes/no/choice to an active pending order question → set `store_info_kind = "greeting"`.
-   - General store enquiries AND browsing/menu requests — **even if `has_pending_order_question` is true**: "what do you sell?", "give me whole menu", "give me menu description please", "what type of brands available?", "give me options", "show me your menu/categories", "which brands/flavors do you have?", "who are you?", "how can I order?" → set `store_info_kind = "menu"`.
+   - General store enquiries AND browsing/menu/availability-list requests — **even if `has_pending_order_question` is true**: "what do you sell?", "give me whole menu", "give me menu description please", "what's in stock currently?", "show available items", "what type of brands available?", "give me options", "show me your menu/categories", "which brands/flavors do you have?", "who are you?", "how can I order?" → set `store_info_kind = "menu"`.
    - Language preference requests — **even if `has_pending_order_question` is true**: "speak in english please", "reply in hindi", "talk in kannada" → set `store_info_kind = "language_switch"` and set `language` to the **requested** target language (e.g. `"en"`, `"hi"`, `"kn"`).
 
 3. `beverage_order_and_query` (`guardrail_reason = "none"`):

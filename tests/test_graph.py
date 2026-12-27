@@ -1030,3 +1030,49 @@ async def test_menu_returns_all_active_skus_language_switch_and_clarify_image_pr
     assert resumed["__interrupt__"][0].value["kind"] == "shop_confirm"
     assert resumed["image_attachments"] == []
     assert resumed["language"] == "en"
+
+
+async def test_switching_from_out_of_stock_item_to_alternative_replaces_it() -> None:
+    store = InMemoryGraphStore()
+    store.products["SODA-OOS"] = {
+        "sku_id": "SODA-OOS",
+        "name": "Club Soda",
+        "brand": "VayuFizz",
+        "pack_size": "750ml x 12 PET bottles",
+        "units_per_case": 12,
+        "unit": "case",
+        "price": Decimal("210.00"),
+        "tax_rate": Decimal("0.1800"),
+        "stock": 0,
+        "max_qty_per_order": 40,
+        "currency": "INR",
+        "is_active": True,
+    }
+    wa = FakeWhatsApp()
+    llm = FakeLLM(
+        intents=[IntentResult(intent=Intent.NEW_ORDER, language="en", reason="order")],
+        parsed_orders=[
+            ParsedOrder(lines=[ParsedLine(raw_phrase="1 club soda 750ml", sku_id="SODA-OOS", quantity=1, unit="case")]),
+            ParsedOrder(lines=[ParsedLine(raw_phrase="1 drinking water 1L", sku_id="COLA-750", quantity=1, unit="case")]),
+        ],
+        replies=[
+            ReplyInterpretation(kind=ReplyKind.CORRECTION, correction_text="1 drinking water 1L", language="en", reason="picked alternative"),
+            ReplyInterpretation(kind=ReplyKind.YES, language="en", reason="confirm"),
+        ],
+    )
+    graph = build_order_desk_graph(
+        GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(), now_fn=lambda: datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc)),
+        checkpointer=MemorySaver(),
+    )
+    cfg = {"configurable": {"thread_id": "thr-oos-swap"}}
+
+    p1 = await graph.ainvoke(_base_state(thread_id="thr-oos-swap", messages=["1 club soda"]), cfg)
+    assert p1["__interrupt__"][0].value["kind"] == "clarify"
+
+    p2 = await graph.ainvoke(Command(resume={"text": "1 drinking water 1L", "messages": ["1 drinking water 1L"]}), cfg)
+    assert p2["__interrupt__"][0].value["kind"] == "shop_confirm"
+    assert [line["sku_id"] for line in p2["priced_draft"]["lines"]] == ["COLA-750"]
+
+    done = await graph.ainvoke(Command(resume={"text": "yes", "messages": ["yes"]}), cfg)
+    assert done["outcome"] == "confirmed_order"
+    assert store.products["COLA-750"]["stock"] == 9

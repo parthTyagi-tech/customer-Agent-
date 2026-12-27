@@ -79,7 +79,6 @@ class PostgresBurstStore:
         lock_key: str,
         include_processing: bool = False,
     ) -> list[dict[str, Any]]:
-        statuses = ("received", "processing") if include_processing else ("received",)
         async with self._pool.connection() as conn:
             async with conn.transaction():
                 lock_cur = await conn.execute(
@@ -90,16 +89,34 @@ class PostgresBurstStore:
                 if not lock_row or not lock_row["locked"]:
                     return []
 
-                cur = await conn.execute(
-                    """
-                    UPDATE inbound_messages
-                    SET status = 'processing',
-                        updated_at = NOW()
-                    WHERE phone = %s AND status = ANY(%s)
-                    RETURNING *
-                    """,
-                    (phone, list(statuses)),
-                )
+                if include_processing:
+                    # Only reclaim 'processing' rows older than 60s so overlapping deploys
+                    # never steal an active in-flight LLM turn and send duplicate replies.
+                    cur = await conn.execute(
+                        """
+                        UPDATE inbound_messages
+                        SET status = 'processing',
+                            updated_at = NOW()
+                        WHERE phone = %s
+                          AND (
+                              status = 'received'
+                              OR (status = 'processing' AND updated_at < NOW() - INTERVAL '60 seconds')
+                          )
+                        RETURNING *
+                        """,
+                        (phone,),
+                    )
+                else:
+                    cur = await conn.execute(
+                        """
+                        UPDATE inbound_messages
+                        SET status = 'processing',
+                            updated_at = NOW()
+                        WHERE phone = %s AND status = 'received'
+                        RETURNING *
+                        """,
+                        (phone,),
+                    )
                 rows = await cur.fetchall()
 
         rows.sort(key=lambda r: (r["received_at"], r["id"]))
@@ -111,7 +128,8 @@ class PostgresBurstStore:
                 """
                 SELECT phone, MAX(shop_id) AS shop_id
                 FROM inbound_messages
-                WHERE status IN ('received', 'processing')
+                WHERE status = 'received'
+                   OR (status = 'processing' AND updated_at < NOW() - INTERVAL '60 seconds')
                 GROUP BY phone
                 ORDER BY MIN(received_at) ASC
                 """
@@ -256,49 +274,57 @@ class BurstProcessor:
         include_processing: bool = False,
     ) -> None:
         try:
-            await self._wait_for_quiet_window(phone)
-            lock_key = f"wa_burst:{self._shop_keys.get(phone) or phone}"
-            claimed = await self._store.claim_pending_for_phone(
-                phone,
-                lock_key=lock_key,
-                include_processing=include_processing,
-            )
-            if not claimed:
-                return
-
-            message_ids = [row["message_id"] for row in claimed]
-            items = [
-                BurstItem(
-                    row=row,
-                    media_base64=self._media_cache.pop(row["message_id"], None),
+            first_pass = True
+            while True:
+                await self._wait_for_quiet_window(phone)
+                claim_started_at = self._last_arrival.get(phone, 0.0)
+                lock_key = f"wa_burst:{self._shop_keys.get(phone) or phone}"
+                claimed = await self._store.claim_pending_for_phone(
+                    phone,
+                    lock_key=lock_key,
+                    include_processing=include_processing and first_pass,
                 )
-                for row in claimed
-            ]
-            chat_id = claimed[-1]["chat_id"]
-            shop_id = claimed[-1].get("shop_id") or self._shop_keys.get(phone)
-            batch = BurstBatch(
-                phone=phone,
-                chat_id=chat_id,
-                shop_id=shop_id,
-                items=items,
-            )
+                first_pass = False
+                if not claimed:
+                    return
 
-            try:
-                await self._batch_handler(batch)
-            except Exception as exc:  # noqa: BLE001 — Rule 7 fail-safe
-                error_summary = f"{type(exc).__name__}: {exc}"
-                logger.exception("Unhandled error processing burst batch for %s", phone)
-                await self._store.record_unhandled_error(
+                message_ids = [row["message_id"] for row in claimed]
+                items = [
+                    BurstItem(
+                        row=row,
+                        media_base64=self._media_cache.pop(row["message_id"], None),
+                    )
+                    for row in claimed
+                ]
+                chat_id = claimed[-1]["chat_id"]
+                shop_id = claimed[-1].get("shop_id") or self._shop_keys.get(phone)
+                batch = BurstBatch(
                     phone=phone,
                     chat_id=chat_id,
                     shop_id=shop_id,
-                    message_ids=message_ids,
-                    error_summary=error_summary,
+                    items=items,
                 )
+
                 try:
-                    await self._whatsapp_client.send_text(chat_id, self._staff_followup_text)
-                except Exception:  # noqa: BLE001 — best-effort follow-up notification
-                    logger.exception("Failed to send staff follow-up reply to %s", chat_id)
+                    await self._batch_handler(batch)
+                except Exception as exc:  # noqa: BLE001 — Rule 7 fail-safe
+                    error_summary = f"{type(exc).__name__}: {exc}"
+                    logger.exception("Unhandled error processing burst batch for %s", phone)
+                    await self._store.record_unhandled_error(
+                        phone=phone,
+                        chat_id=chat_id,
+                        shop_id=shop_id,
+                        message_ids=message_ids,
+                        error_summary=error_summary,
+                    )
+                    try:
+                        await self._whatsapp_client.send_text(chat_id, self._staff_followup_text)
+                    except Exception:  # noqa: BLE001 — best-effort follow-up notification
+                        logger.exception("Failed to send staff follow-up reply to %s", chat_id)
+
+                # If another message arrived while we were processing, handle it right away.
+                if self._last_arrival.get(phone, 0.0) <= claim_started_at:
+                    return
         finally:
             self._tasks.pop(phone, None)
 

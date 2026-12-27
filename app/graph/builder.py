@@ -115,6 +115,7 @@ def _merge_lines(
     *,
     is_modify: bool,
     replace_unresolved: bool = False,
+    blocked_skus: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     if not is_modify or not existing_lines:
         return list(incoming_lines)
@@ -127,16 +128,21 @@ def _merge_lines(
     all_incoming_resolved = bool(incoming_lines) and all(
         line.get("sku_id") is not None for line in incoming_lines
     )
+    drop_skus = blocked_skus or set()
 
     merged: list[dict[str, Any]] = []
     for line in existing_lines:
-        if line.get("sku_id") is None and incoming_skus:
+        sku = line.get("sku_id")
+        if sku is None and incoming_skus:
             candidates = {str(c) for c in (line.get("candidate_sku_ids") or [])}
             if (candidates and (candidates & incoming_skus)) or (
                 replace_unresolved and all_incoming_resolved
             ):
                 # Drop superseded unresolved clarify line once the shop supplies a clear SKU or order photo.
                 continue
+        if sku is not None and str(sku) in drop_skus and incoming_skus and str(sku) not in incoming_skus:
+            # Drop out-of-stock / insufficient-stock item once the shop switches to an alternative product.
+            continue
         merged.append(dict(line))
 
     index_by_sku = {
@@ -272,10 +278,10 @@ def _build_catalogue_options(catalogue: list[dict[str, Any]]) -> list[dict[str, 
 
 
 def _format_full_menu_text(catalogue: list[dict[str, Any]]) -> str:
-    """Deterministically format every active catalog SKU grouped by brand (no stock counts)."""
+    """Deterministically format every active in-stock catalog SKU grouped by brand (no stock counts)."""
     by_brand: dict[str, list[dict[str, Any]]] = {}
     for item in catalogue:
-        if not item.get("is_active", True):
+        if not item.get("is_active", True) or int(item.get("stock", 0)) <= 0:
             continue
         brand = str(item.get("brand", "")).strip() or "Other"
         by_brand.setdefault(brand, []).append(item)
@@ -556,6 +562,12 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             else:
                 valid_incoming.append(line)
 
+        blocked_skus = {
+            str(issue["sku_id"])
+            for issue in (state.get("validation_issues") or [])
+            if issue.get("sku_id")
+            and issue.get("code") in {"out_of_stock", "insufficient_stock", "inactive_sku"}
+        }
         reply_kind = state.get("reply_kind")
         is_modify = state.get("intent") == Intent.MODIFY_ORDER.value or bool(existing)
         replace_unresolved = reply_kind in {
@@ -567,6 +579,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             valid_incoming,
             is_modify=is_modify,
             replace_unresolved=replace_unresolved,
+            blocked_skus=blocked_skus if replace_unresolved else None,
         )
         if rejected_not_carried and not valid_incoming:
             # Keep existing valid draft untouched & don't bump draft_version when only unsupported items arrived.

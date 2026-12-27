@@ -393,3 +393,43 @@ async def test_bridge_whatsapp_client_sends_plain_text_with_secret() -> None:
         )
         with pytest.raises(ValueError):
             await client.send_text("120363000000000000@g.us", "Should block group")
+
+
+async def test_message_arriving_during_processing_is_picked_up() -> None:
+    store = InMemoryWebhookAndBurstStore()
+    seen_batches: list[list[str]] = []
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def handler(batch: BurstBatch) -> None:
+        ids = [item.row["message_id"] for item in batch.items]
+        seen_batches.append(ids)
+        if ids == ["M-A"]:
+            first_entered.set()
+            await release_first.wait()
+        await store.mark_batch_status(ids, status="processed")
+
+    app = create_app(
+        settings=_make_settings(burst_wait_seconds=0.02),
+        webhook_repo=store,
+        burst_store=store,
+        whatsapp_client=FakeWhatsAppClient(),
+        batch_handler=handler,
+        staff_followup_text="Staff will follow up.",
+    )
+    headers = {"X-Bridge-Secret": BRIDGE_SECRET}
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            await client.post("/webhook", headers=headers, json=_text_payload("M-A"))
+            await first_entered.wait()
+            # Arrive while M-A is already processing inside batch_handler!
+            await client.post("/webhook", headers=headers, json=_text_payload("M-B"))
+            release_first.set()
+            await app.state.burst_processor.flush_all()
+
+    assert seen_batches == [["M-A"], ["M-B"]]
+    assert store.messages["M-A"]["status"] == "processed"
+    assert store.messages["M-B"]["status"] == "processed"
