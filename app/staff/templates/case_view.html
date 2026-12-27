@@ -70,7 +70,8 @@
 {% if case.status in ['open', 'in_review'] %}
 <section class="card">
   <h2>Review & Decide</h2>
-  <form method="post" action="/staff/cases/{{ case.id }}/decide" onsubmit="this.querySelectorAll('button').forEach(b=>b.disabled=true)">
+  <form method="post" action="/staff/cases/{{ case.id }}/decide" onsubmit="if(this.dataset.submitted==='1'){return false;}this.dataset.submitted='1';var btns=this.querySelectorAll('button');setTimeout(function(){btns.forEach(function(b){b.disabled=true;});},0);">
+    <input type="hidden" name="action" id="decision-action" value="">
     {% if case.reason_code == 'shop_registration' %}
       <h3>Shop Registration Details</h3>
       <label class="field">
@@ -129,8 +130,9 @@
     </label>
 
     <div class="actions">
-      <button type="submit" name="action" value="approve" class="btn btn-primary">Approve</button>
-      <button type="submit" name="action" value="reject" class="btn btn-danger">Reject</button>
+      <button type="submit" class="btn btn-primary" onclick="document.getElementById('decision-action').value='approve'">Approve</button>
+      <button type="submit" class="btn" onclick="document.getElementById('decision-action').value='reply'">Reply</button>
+      <button type="submit" class="btn btn-danger" onclick="document.getElementById('decision-action').value='reject'">Reject</button>
     </div>
   </form>
 </section>

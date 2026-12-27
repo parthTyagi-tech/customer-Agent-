@@ -452,3 +452,36 @@ async def test_approve_shop_registration_creates_shop_and_notifies_whatsapp() ->
     assert created_shops[0]["phone"] == "+919457394775"
     assert len(wa.sent) == 1
     assert "Arvendra Cola" in wa.sent[0][1]
+
+
+async def test_reply_on_non_graph_case_sends_whatsapp_message() -> None:
+    store = InMemoryStaffStore()
+    store.queue = [
+        {
+            "id": 9,
+            "status": "open",
+            "reason_code": "unhandled_error",
+            "summary": "Unhandled error while processing inbound message batch",
+            "phone": "+918840700137",
+            "chat_id": "152643322290352@lid",
+            "shop_id": None,
+            "details_json": {"error": "old error"},
+            "created_at": NOW_UTC,
+        }
+    ]
+    wa = FakeWhatsApp()
+    app = _make_app(store, whatsapp_client=wa)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            page = await client.get("/staff/cases/9", auth=STAFF_AUTH)
+            resp = await client.post(
+                "/staff/cases/9/decide",
+                auth=STAFF_AUTH,
+                data={"action": "reply", "reply_text": "sorry"},
+                follow_redirects=False,
+            )
+
+    assert page.status_code == 200
+    assert 'id="decision-action"' in page.text
+    assert resp.status_code == 303 and "decision_saved" in resp.headers["location"]
+    assert wa.sent == [("152643322290352@lid", "sorry")]

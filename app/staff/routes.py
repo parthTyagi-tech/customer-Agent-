@@ -330,6 +330,22 @@ async def decide_case(
                 url=f"/staff/cases/{item_id}?error={quote(f'Decision saved, but WhatsApp send/resume failed: {exc}')}",
                 status_code=status.HTTP_303_SEE_OTHER,
             )
+    elif decision.reply_text:
+        wa_client = getattr(request.app.state, "whatsapp_client", None)
+        chat_id = case.get("chat_id")
+        if wa_client is not None and chat_id:
+            try:
+                await wa_client.send_text(str(chat_id), decision.reply_text)
+            except Exception as exc:  # noqa: BLE001 — never hide bridge send failure from staff
+                return RedirectResponse(
+                    url=f"/staff/cases/{item_id}?error={quote(f'Decision saved, but WhatsApp send failed: {exc}')}",
+                    status_code=status.HTTP_303_SEE_OTHER,
+                )
+        else:
+            return RedirectResponse(
+                url=f"/staff/cases/{item_id}?error={quote('Decision saved, but no WhatsApp chat_id is recorded for this case.')}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
 
     return RedirectResponse(
         url=f"/staff/cases/{item_id}?notice=decision_saved",
