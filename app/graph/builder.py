@@ -687,6 +687,8 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
                 "name": catalogue_by_sku[sku]["name"],
                 "brand": catalogue_by_sku[sku]["brand"],
                 "pack_size": catalogue_by_sku[sku]["pack_size"],
+                "currency": catalogue_by_sku[sku].get("currency")
+                or (state.get("shop") or {}).get("currency"),
                 "price": catalogue_by_sku[sku]["price"],
                 "stock": catalogue_by_sku[sku]["stock"],
             }
@@ -1130,6 +1132,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
                 "issues": state.get("validation_issues") or [],
                 "unreadable_parts": state.get("unreadable_parts") or [],
                 "messages": state.get("messages") or [],
+                "message_ids": list(msg_ids),
                 "draft": state.get("priced_draft"),
             },
         )

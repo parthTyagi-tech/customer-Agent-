@@ -11,7 +11,12 @@ CONTEXT PROVIDED:
 - Current draft (optional): existing draft lines if the shop is modifying an order.
 
 STRICT EXTRACTION RULES:
-1. Read text, audio, and images directly in **any language, script, or code-mixed style**, and match requested drinks to the canonical catalogue `sku_id`s using both the catalogue and `shop_aliases`. Provide a faithful transcript of audio and text read from images in `transcript`. List ONLY genuinely blurry, cut off, corrupted, or inaudible portions in `unreadable_parts`. If a clear message is only asking what other products are available (naming no item to buy), return `lines: []` and keep `unreadable_parts` empty.
+0. **LEGIBILITY CHECK FIRST (ANTI-HALLUCINATION GATE — DO THIS BEFORE LOOKING AT `catalogue`, `shop_aliases`, OR `recent_orders`)**:
+   - Inspect the raw image or audio FIRST on its own merits. Emit `transcript` and `unreadable_parts` BEFORE `lines`.
+   - If ANY handwritten/printed word, product name, brand, pack size, or quantity in an image is out-of-focus, motion-blurred, smudged, smeared, ink-blotted, glared over, faded, crumpled, or cut off so that two careful humans could NOT agree verbatim on every letter and digit — **do NOT guess, autocomplete, or fuzzy-match it to any `catalogue` product (never turn faint strokes like "S..." into "Sparkling water", "Sparkling lemon", or invented names)**.
+   - Record every unclear/blurry/inaudible portion in `unreadable_parts` (e.g. `"Line 1 illegible due to motion blur"`, `"Entire photo is out of focus and unreadable"`). Do NOT create a `ParsedLine` for an unreadable item!
+   - If the ENTIRE image is blurry/unreadable (or audio is unintelligible), return `lines: []`, set `transcript` to a brief honest note describing the unreadable input, and put the reason in `unreadable_parts` so it goes to human staff review.
+1. For CLEAR, fully legible parts in **any language, script, or code-mixed style**, match requested drinks to the canonical catalogue `sku_id`s using both the catalogue and `shop_aliases`. Provide a faithful transcript of clear audio/image text in `transcript`. If a clear message is only asking what other products are available (naming no item to buy), return `lines: []` and keep `unreadable_parts` empty.
 2. Use ONLY `sku_id` values that appear verbatim in the provided Catalogue. NEVER invent a SKU ID.
 3. If two or more catalogue products fit a phrase — including broad category phrases like "soft drinks", "cold drinks", "sodas", "juices", "water", "iced tea", "cold coffee", or ambiguous brand, flavor, sugar variant, or pack size — leave `sku_id` as null, put every matching catalogue SKU in `candidate_sku_ids`, and set `issue` to `"ambiguous_sku"`.
 4. Distinguish clearly between unsupported categories and unrecognized drinks:

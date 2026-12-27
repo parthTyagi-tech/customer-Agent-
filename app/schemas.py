@@ -212,11 +212,13 @@ class ParsedLine(StrictModel):
 
 
 class ParsedOrder(StrictModel):
+    # Keep transcript and unreadable_parts FIRST so structured JSON generation
+    # assesses image/audio legibility honestly BEFORE emitting any order lines.
+    transcript: str | None = Field(default=None, min_length=1)
+    unreadable_parts: list[str] = Field(default_factory=list)
     lines: list[ParsedLine] = Field(default_factory=list)
     delivery_date: date | None = None
     notes: str | None = Field(default=None, min_length=1)
-    transcript: str | None = Field(default=None, min_length=1)
-    unreadable_parts: list[str] = Field(default_factory=list)
 
     @field_validator("unreadable_parts")
     @classmethod

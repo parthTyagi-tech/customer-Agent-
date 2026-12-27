@@ -108,6 +108,9 @@ async def case_view(request: Request, item_id: int) -> HTMLResponse:
     candidate_msg_ids: list[str] = []
     if case.get("message_id"):
         candidate_msg_ids.append(str(case["message_id"]))
+    for msg_id in details.get("message_ids") or []:
+        if msg_id:
+            candidate_msg_ids.append(str(msg_id))
     for followup in details.get("followup_messages") or []:
         if followup.get("message_id"):
             candidate_msg_ids.append(str(followup["message_id"]))
@@ -216,6 +219,45 @@ async def decide_case(
             "max_order_total": max_order_total,
         }
 
+    details = case.get("details_json") or case.get("details") or {}
+    draft = details.get("draft") or {}
+
+    # Validate edited lines BEFORE atomically claiming/resolving the case so an
+    # invalid form edit never hides an unresolved item from /staff/needs-attention.
+    parsed_edit: tuple[list[dict[str, Any]], Decimal, Decimal, Decimal] | None = None
+    resolved_currency: str | None = str(draft["currency"]) if draft.get("currency") else None
+    if not is_shop_registration and decision.action in {
+        StaffDecisionAction.APPROVE,
+        StaffDecisionAction.APPROVE_WITH_NOTE,
+    }:
+        sku_ids = [str(v) for v in form.getlist("sku_id")]
+        quantities = [str(v) for v in form.getlist("quantity")]
+        removals = {str(v) for v in form.getlist("remove_index")}
+        if sku_ids:
+            catalogue = await store.list_catalogue()
+            catalogue_by_sku = {str(p["sku_id"]): p for p in catalogue}
+            try:
+                parsed_edit = parse_and_price_edited_lines(
+                    sku_ids=sku_ids,
+                    quantities=quantities,
+                    removals=removals,
+                    catalogue_by_sku=catalogue_by_sku,
+                )
+            except ValueError as exc:
+                return RedirectResponse(
+                    url=f"/staff/cases/{item_id}?error={quote(str(exc))}",
+                    status_code=status.HTTP_303_SEE_OTHER,
+                )
+            if parsed_edit[0] and not resolved_currency:
+                first_sku = str(parsed_edit[0][0]["sku_id"])
+                db_currency = str(catalogue_by_sku[first_sku].get("currency") or "").strip()
+                if not db_currency:
+                    return RedirectResponse(
+                        url=f"/staff/cases/{item_id}?error={quote('Order currency is missing from draft and catalogue.')}",
+                        status_code=status.HTTP_303_SEE_OTHER,
+                    )
+                resolved_currency = db_currency
+
     # Double-submission guard: atomic DB claim on open/in_review only.
     new_status = "rejected" if decision.action == StaffDecisionAction.REJECT else "resolved"
     claimed = await store.claim_and_resolve_case(
@@ -253,65 +295,43 @@ async def decide_case(
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
-    details = case.get("details_json") or case.get("details") or {}
-    draft = details.get("draft") or {}
-
     edited_lines_payload: dict[str, Any] | None = None
-    if decision.action in {StaffDecisionAction.APPROVE, StaffDecisionAction.APPROVE_WITH_NOTE}:
-        sku_ids = [str(v) for v in form.getlist("sku_id")]
-        quantities = [str(v) for v in form.getlist("quantity")]
-        removals = {str(v) for v in form.getlist("remove_index")}
-        if sku_ids:
-            catalogue = await store.list_catalogue()
-            catalogue_by_sku = {str(p["sku_id"]): p for p in catalogue}
-            try:
-                priced_lines, subtotal, tax_total, grand_total = parse_and_price_edited_lines(
-                    sku_ids=sku_ids,
-                    quantities=quantities,
-                    removals=removals,
-                    catalogue_by_sku=catalogue_by_sku,
-                )
-            except ValueError as exc:
-                return RedirectResponse(
-                    url=f"/staff/cases/{item_id}?error={quote(str(exc))}",
-                    status_code=status.HTTP_303_SEE_OTHER,
-                )
-            if priced_lines and case.get("order_id") and case.get("shop_id"):
-                currency = str(draft.get("currency") or priced_lines[0].get("currency") or "INR")
-                if draft.get("currency"):
-                    currency = str(draft["currency"])
-                draft_version = int(details.get("draft_version") or 1) + 1
-                await store.update_draft_for_approval(
-                    draft_id=str(case["order_id"]),
-                    shop_id=str(case["shop_id"]),
-                    source_message_id=case.get("message_id"),
-                    currency=currency,
-                    subtotal=subtotal,
-                    tax_total=tax_total,
-                    grand_total=grand_total,
-                    delivery_date=None,
-                    notes=decision.note,
-                    draft_version=draft_version,
-                    lines=priced_lines,
-                )
-                edited_lines_payload = {
-                    **draft,
-                    "currency": currency,
-                    "subtotal": str(subtotal),
-                    "tax_total": str(tax_total),
-                    "grand_total": str(grand_total),
-                    "lines": [
-                        {
-                            **line,
-                            "unit_price": str(line["unit_price"]),
-                            "tax_rate": str(line["tax_rate"]),
-                            "line_subtotal": str(line["line_subtotal"]),
-                            "line_tax": str(line["line_tax"]),
-                            "line_total": str(line["line_total"]),
-                        }
-                        for line in priced_lines
-                    ],
-                }
+    if parsed_edit is not None:
+        priced_lines, subtotal, tax_total, grand_total = parsed_edit
+        if priced_lines and case.get("order_id") and case.get("shop_id") and resolved_currency:
+            currency = resolved_currency
+            draft_version = int(details.get("draft_version") or 1) + 1
+            await store.update_draft_for_approval(
+                draft_id=str(case["order_id"]),
+                shop_id=str(case["shop_id"]),
+                source_message_id=case.get("message_id"),
+                currency=currency,
+                subtotal=subtotal,
+                tax_total=tax_total,
+                grand_total=grand_total,
+                delivery_date=None,
+                notes=decision.note,
+                draft_version=draft_version,
+                lines=priced_lines,
+            )
+            edited_lines_payload = {
+                **draft,
+                "currency": currency,
+                "subtotal": str(subtotal),
+                "tax_total": str(tax_total),
+                "grand_total": str(grand_total),
+                "lines": [
+                    {
+                        **line,
+                        "unit_price": str(line["unit_price"]),
+                        "tax_rate": str(line["tax_rate"]),
+                        "line_subtotal": str(line["line_subtotal"]),
+                        "line_tax": str(line["line_tax"]),
+                        "line_total": str(line["line_total"]),
+                    }
+                    for line in priced_lines
+                ],
+            }
 
     # Resume paused LangGraph staff_review interrupt with validated StaffDecision.
     graph = getattr(request.app.state, "graph", None)
