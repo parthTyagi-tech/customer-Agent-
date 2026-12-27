@@ -96,6 +96,17 @@ class InMemoryStaffStore:
         case["resolution_note"] = resolution_note
         return case
 
+    async def dismiss_open_errors(self, *, assigned_to: str) -> int:
+        count = 0
+        for item in self.queue:
+            if item["status"] in {"open", "in_review"} and item["reason_code"] == "unhandled_error":
+                item["status"] = "resolved"
+                item["assigned_to"] = assigned_to
+                item["resolution_action"] = "dismissed_error"
+                item["resolution_note"] = "Bulk-dismissed from staff dashboard"
+                count += 1
+        return count
+
     async def update_draft_for_approval(self, **kwargs: Any) -> dict[str, Any]:
         self.orders[kwargs["draft_id"]] = {**kwargs, "status": "awaiting_staff"}
         return self.orders[kwargs["draft_id"]]
@@ -485,3 +496,48 @@ async def test_reply_on_non_graph_case_sends_whatsapp_message() -> None:
     assert 'id="decision-action"' in page.text
     assert resp.status_code == 303 and "decision_saved" in resp.headers["location"]
     assert wa.sent == [("152643322290352@lid", "sorry")]
+
+
+async def test_dismiss_open_errors_leaves_real_cases_visible() -> None:
+    store = InMemoryStaffStore()
+    store.queue = [
+        {
+            "id": 10,
+            "status": "open",
+            "reason_code": "unhandled_error",
+            "summary": "Unhandled error while processing inbound message batch",
+            "phone": "+919160001281",
+            "chat_id": "919160001281@s.whatsapp.net",
+            "shop_id": "SHP-ERR",
+            "details_json": {"error": "old 404"},
+            "created_at": NOW_UTC,
+        },
+        {
+            "id": 182,
+            "status": "open",
+            "reason_code": "unreadable_input",
+            "summary": "Blurry photo",
+            "phone": "+918840700137",
+            "chat_id": "152643322290352@lid",
+            "shop_id": "SHP-1",
+            "order_id": "DRF-BLUR-1",
+            "details_json": {"unreadable_parts": ["Line 1 blurry"]},
+            "created_at": NOW_UTC,
+        },
+    ]
+    store.threads["SHP-ERR"] = "thr-err"
+    wa = FakeWhatsApp()
+    app = _make_app(store, whatsapp_client=wa)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            before = await client.get("/staff/needs-attention", auth=STAFF_AUTH)
+            assert "Dismiss All Error Alerts" in before.text
+            resp = await client.post("/staff/cases/dismiss-errors", auth=STAFF_AUTH, follow_redirects=False)
+            after = await client.get("/staff/needs-attention", auth=STAFF_AUTH)
+
+    assert resp.status_code == 303 and "dismissed_errors" in resp.headers["location"]
+    assert "DRF-BLUR-1" in after.text
+    assert "Dismiss All Error Alerts" not in after.text
+    assert store.queue[0]["status"] == "resolved"
+    assert store.queue[1]["status"] == "open"
+    assert wa.sent == []

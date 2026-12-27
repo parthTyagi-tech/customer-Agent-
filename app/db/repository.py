@@ -641,6 +641,29 @@ async def resolve_staff_queue_item(
     return await cur.fetchone()
 
 
+async def dismiss_open_errors(
+    conn: psycopg.AsyncConnection,
+    *,
+    assigned_to: str,
+) -> int:
+    """Resolve all open/in_review unhandled_error rows without touching order threads."""
+    cur = await conn.execute(
+        """
+        UPDATE staff_queue
+        SET status = 'resolved',
+            assigned_to = %s,
+            resolution_action = 'dismissed_error',
+            resolution_note = 'Bulk-dismissed from staff dashboard',
+            resolved_at = NOW(),
+            updated_at = NOW()
+        WHERE status IN ('open', 'in_review')
+          AND reason_code = 'unhandled_error'
+        """,
+        (assigned_to,),
+    )
+    return cur.rowcount or 0
+
+
 # ---------------------------------------------------------------------------
 # Shop threads (one open LangGraph thread per shop)
 # ---------------------------------------------------------------------------

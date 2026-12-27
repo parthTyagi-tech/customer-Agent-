@@ -7,6 +7,7 @@ from psycopg_pool import AsyncConnectionPool
 from app.db.repository import (
     claim_and_resolve_staff_item,
     create_or_activate_shop,
+    dismiss_open_errors as repo_dismiss_open_errors,
     get_case_media,
     get_inbound_message,
     get_open_thread_for_shop,
@@ -47,6 +48,8 @@ class StaffDashboardStore(Protocol):
         resolution_action: str,
         resolution_note: str | None,
     ) -> dict[str, Any] | None: ...
+
+    async def dismiss_open_errors(self, *, assigned_to: str) -> int: ...
 
     async def update_draft_for_approval(
         self,
@@ -147,6 +150,11 @@ class PostgresStaffDashboardStore:
                     resolution_action=resolution_action,
                     resolution_note=resolution_note,
                 )
+
+    async def dismiss_open_errors(self, *, assigned_to: str) -> int:
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                return await repo_dismiss_open_errors(conn, assigned_to=assigned_to)
 
     async def update_draft_for_approval(
         self,

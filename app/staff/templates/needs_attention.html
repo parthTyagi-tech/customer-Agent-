@@ -4,7 +4,14 @@
 <h1>Needs Attention</h1>
 
 <section class="section">
-  <h2>Staff Queue ({{ queue_items | length }})</h2>
+  <div class="page-head">
+    <h2>Staff Queue ({{ queue_items | length }})</h2>
+    {% if error_count %}
+      <form method="post" action="/staff/cases/dismiss-errors" onsubmit="this.querySelectorAll('button').forEach(b=>b.disabled=true)">
+        <button type="submit" class="btn btn-secondary">Dismiss All Error Alerts</button>
+      </form>
+    {% endif %}
+  </div>
   {% if queue_items %}
     <div class="card-list">
       {% for item in queue_items %}

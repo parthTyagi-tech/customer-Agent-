@@ -35,7 +35,7 @@
 
     {% if notice %}
       <div class="banner banner-info" role="status">
-        {% if notice == 'already_handled' %}This case was already handled.{% elif notice == 'already_dispatched' %}This order was already dispatched.{% elif notice == 'marked_dispatched' %}Order marked as dispatched.{% elif notice == 'decision_saved' %}Decision saved.{% else %}{{ notice }}{% endif %}
+        {% if notice == 'already_handled' %}This case was already handled.{% elif notice == 'already_dispatched' %}This order was already dispatched.{% elif notice == 'marked_dispatched' %}Order marked as dispatched.{% elif notice == 'decision_saved' %}Decision saved.{% elif notice == 'dismissed_errors' %}All open error alerts were dismissed.{% else %}{{ notice }}{% endif %}
       </div>
     {% endif %}
 

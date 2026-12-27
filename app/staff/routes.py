@@ -77,6 +77,7 @@ async def needs_attention(request: Request) -> HTMLResponse:
     store = _get_store(request)
     queue_items = await store.list_open_queue()
     unanswered_drafts = await store.list_unanswered_drafts()
+    error_count = sum(1 for item in queue_items if item.get("reason_code") == "unhandled_error")
     bridge_health = await _fetch_bridge_health(request)
     return templates.TemplateResponse(
         request=request,
@@ -86,9 +87,23 @@ async def needs_attention(request: Request) -> HTMLResponse:
             "bridge_health": bridge_health,
             "queue_items": queue_items,
             "unanswered_drafts": unanswered_drafts,
+            "error_count": error_count,
             "notice": request.query_params.get("notice"),
             "error": request.query_params.get("error"),
         },
+    )
+
+
+@router.post("/cases/dismiss-errors")
+async def dismiss_error_cases(
+    request: Request,
+    staff_user: Annotated[str, Depends(require_staff_user)],
+) -> RedirectResponse:
+    store = _get_store(request)
+    await store.dismiss_open_errors(assigned_to=staff_user)
+    return RedirectResponse(
+        url="/staff/needs-attention?notice=dismissed_errors",
+        status_code=status.HTTP_303_SEE_OTHER,
     )
 
 
@@ -334,9 +349,14 @@ async def decide_case(
             }
 
     # Resume paused LangGraph staff_review interrupt with validated StaffDecision.
+    # Never fall back to an unrelated open thread when resolving unhandled_error rows.
     graph = getattr(request.app.state, "graph", None)
     thread_id: str | None = details.get("thread_id")
-    if thread_id is None and case.get("shop_id"):
+    if (
+        thread_id is None
+        and case.get("shop_id")
+        and case.get("reason_code") != "unhandled_error"
+    ):
         thread_id = await store.get_open_thread_id(str(case["shop_id"]))
 
     if graph is not None and thread_id:
