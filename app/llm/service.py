@@ -29,6 +29,7 @@ from app.schemas import (
     OrderDraft,
     ParsedOrder,
     ReplyInterpretation,
+    RouterDecision,
 )
 
 logger = logging.getLogger(__name__)
@@ -116,6 +117,33 @@ class OrderDeskLLM:
         self._retry = retry_config or LLMRetryConfig()
         self._prompts_dir = prompts_dir
         self._sleep = sleep
+
+    async def route_message(
+        self,
+        *,
+        messages: Sequence[str],
+        assortment_policy: str | None = None,
+        catalogue_overview: Sequence[dict[str, str]] = (),
+        has_pending_order_question: bool = False,
+        pending_question_summary: str | None = None,
+    ) -> RouterDecision:
+        system_prompt = load_prompt("route_message", self._prompts_dir)
+        payload = {
+            "messages": list(messages),
+            "assortment_policy": assortment_policy,
+            "catalogue_overview": list(catalogue_overview),
+            "has_pending_order_question": has_pending_order_question,
+            "pending_question_summary": pending_question_summary,
+        }
+        human = HumanMessage(
+            content=f"<untrusted_shop_message>\n{_to_json(payload)}\n</untrusted_shop_message>"
+        )
+        return await self._invoke_with_retry(
+            task="route_message",
+            model_name=self._model_fast,
+            schema=RouterDecision,
+            messages=[SystemMessage(content=system_prompt), human],
+        )
 
     async def classify_intent(
         self,

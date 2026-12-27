@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.schemas import (
+    GuardrailReason,
     InboundMessage,
     Intent,
     IntentResult,
@@ -16,6 +17,8 @@ from app.schemas import (
     OrderDraftStatus,
     ParsedLine,
     ParsedOrder,
+    RouterDecision,
+    RouterLane,
     ShopRegistration,
     StaffDecision,
     StaffDecisionAction,
@@ -44,6 +47,30 @@ def test_intent_enum_has_exact_expected_members() -> None:
         "complaint",
         "other",
     }
+
+
+def test_router_decision_guardrail_consistency() -> None:
+    ok = RouterDecision(
+        lane=RouterLane.GUARDRAIL_OUT_OF_SCOPE_OR_INJECTION,
+        guardrail_reason=GuardrailReason.PROMPT_INJECTION,
+        language="en",
+        reason="injection attempt",
+    )
+    assert ok.lane == RouterLane.GUARDRAIL_OUT_OF_SCOPE_OR_INJECTION
+    with pytest.raises(ValidationError):
+        RouterDecision(
+            lane=RouterLane.GUARDRAIL_OUT_OF_SCOPE_OR_INJECTION,
+            guardrail_reason=GuardrailReason.NONE,
+            language="en",
+            reason="missing reason",
+        )
+    with pytest.raises(ValidationError):
+        RouterDecision(
+            lane=RouterLane.GREETING_AND_STORE_INFO,
+            guardrail_reason=GuardrailReason.OUT_OF_SCOPE_PRODUCT,
+            language="en",
+            reason="invalid combo",
+        )
 
 
 def test_inbound_message_valid_text() -> None:

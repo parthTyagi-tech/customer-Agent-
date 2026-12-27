@@ -20,9 +20,12 @@ from app.llm.service import OrderDeskLLM
 from app.schemas import (
     CancelConfirmInterruptPayload,
     ClarifyInterruptPayload,
+    GuardrailReason,
     Intent,
     OrderDraft,
     ReplyKind,
+    RouterDecision,
+    RouterLane,
     ShopConfirmInterruptPayload,
     StaffDecision,
     StaffDecisionAction,
@@ -196,6 +199,33 @@ def _get_assortment_policy(data_dir: Path) -> str | None:
     return None
 
 
+def _build_catalogue_overview(catalogue: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Distinct (name, brand) pairs only — never exposes stock counts or prices."""
+    seen: set[tuple[str, str]] = set()
+    overview: list[dict[str, str]] = []
+    for item in catalogue:
+        name = str(item.get("name", "")).strip()
+        brand = str(item.get("brand", "")).strip()
+        if not name or (name, brand) in seen:
+            continue
+        seen.add((name, brand))
+        overview.append({"name": name, "brand": brand})
+    return overview
+
+
+def _distinct_categories_and_brands(catalogue: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    categories: list[str] = []
+    brands: list[str] = []
+    for item in catalogue:
+        name = str(item.get("name", "")).strip()
+        brand = str(item.get("brand", "")).strip()
+        if name and name not in categories:
+            categories.append(name)
+        if brand and brand not in brands:
+            brands.append(brand)
+    return categories, brands
+
+
 def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
     """Build and compile the versioned HITL WhatsApp Order Desk LangGraph StateGraph."""
 
@@ -231,7 +261,101 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             "draft_version": state.get("draft_version", 0),
         }
 
-    # --- Intent classification ---
+    # --- 3-Lane Front-Door LLM Router ---
+    async def route_message_node(state: OrderDeskState) -> dict[str, Any]:
+        pre_routed = state.get("pre_routed_decision")
+        if pre_routed:
+            decision = RouterDecision.model_validate(pre_routed)
+            return {
+                "router_lane": decision.lane.value,
+                "guardrail_reason": decision.guardrail_reason.value,
+                "guardrail_item": decision.requested_item,
+                "language": decision.language,
+                "pre_routed_decision": None,
+            }
+
+        texts = [m for m in (state.get("messages") or []) if isinstance(m, str) and m.strip()]
+        has_media = bool(state.get("audio_attachments") or state.get("image_attachments"))
+        if not texts and has_media:
+            # Audio/image with no text goes directly to native multimodal Lane 1 order parsing.
+            return {
+                "router_lane": RouterLane.BEVERAGE_ORDER_AND_QUERY.value,
+                "guardrail_reason": GuardrailReason.NONE.value,
+                "guardrail_item": None,
+            }
+
+        decision = await deps.llm.route_message(
+            messages=texts,
+            assortment_policy=_get_assortment_policy(deps.data_dir),
+            catalogue_overview=_build_catalogue_overview(state.get("catalogue") or []),
+            has_pending_order_question=bool(state.get("pending_question")),
+            pending_question_summary=state.get("pending_question"),
+        )
+        return {
+            "router_lane": decision.lane.value,
+            "guardrail_reason": decision.guardrail_reason.value,
+            "guardrail_item": decision.requested_item,
+            "language": decision.language,
+        }
+
+    # --- Lane 2: Greetings & general store info ("what do you sell?") ---
+    async def handle_greeting_and_info(state: OrderDeskState) -> dict[str, Any]:
+        categories, brands = _distinct_categories_and_brands(state.get("catalogue") or [])
+        shop = state.get("shop") or {}
+        composed = await deps.llm.compose_reply(
+            language=state.get("language") or "en",
+            goal="greet_and_explain_store_offerings",
+            facts={
+                "shop_name": shop.get("shop_name"),
+                "product_assortment": _get_assortment_policy(deps.data_dir),
+                "available_categories": categories,
+                "available_brands": brands,
+                "order_cutoff_time": deps.settings.order_cutoff_time.isoformat(timespec="minutes"),
+                "timezone": deps.settings.timezone,
+                "messages": state.get("messages") or [],
+            },
+        )
+        return {
+            "reply_text": composed.text,
+            "outcome": "answered_question",
+        }
+
+    # --- Lane 3: Guardrail (prompt injection / data exfiltration / out-of-scope product) ---
+    async def handle_guardrail(state: OrderDeskState) -> dict[str, Any]:
+        reason = state.get("guardrail_reason") or GuardrailReason.PROMPT_INJECTION.value
+        if reason in {
+            GuardrailReason.PROMPT_INJECTION.value,
+            GuardrailReason.DATA_EXFILTRATION.value,
+        }:
+            # Rule 5: strictly ZERO catalogue, stock, price, draft, or order facts passed!
+            composed = await deps.llm.compose_reply(
+                language=state.get("language") or "en",
+                goal="refuse_prompt_injection_or_exfiltration",
+                facts={"guardrail_reason": reason},
+            )
+            return {
+                "reply_text": composed.text,
+                "outcome": "answered_question",
+            }
+
+        categories, brands = _distinct_categories_and_brands(state.get("catalogue") or [])
+        composed = await deps.llm.compose_reply(
+            language=state.get("language") or "en",
+            goal="politely_decline_out_of_scope_product",
+            facts={
+                "guardrail_reason": GuardrailReason.OUT_OF_SCOPE_PRODUCT.value,
+                "requested_item": state.get("guardrail_item"),
+                "product_assortment": _get_assortment_policy(deps.data_dir),
+                "available_categories": categories,
+                "available_brands": brands,
+            },
+        )
+        return {
+            "reply_text": composed.text,
+            "outcome": "answered_question",
+        }
+
+    # --- Lane 1 Intent classification ---
     async def classify_intent_node(state: OrderDeskState) -> dict[str, Any]:
         result = await deps.llm.classify_intent(
             messages=state.get("messages") or [],
@@ -765,13 +889,17 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         }
 
     async def reply_not_carried_only(state: OrderDeskState) -> dict[str, Any]:
+        categories, brands = _distinct_categories_and_brands(state.get("catalogue") or [])
+        not_carried = list(state.get("not_carried_items") or [])
         composed = await deps.llm.compose_reply(
             language=state.get("language") or "en",
-            goal="politely_explain_non_alcoholic_cold_drinks_only",
+            goal="politely_decline_out_of_scope_product",
             facts={
-                "not_carried_items": list(state.get("not_carried_items") or []),
-                "policies": load_policies(deps.data_dir),
-                "catalogue": state.get("catalogue") or [],
+                "guardrail_reason": GuardrailReason.OUT_OF_SCOPE_PRODUCT.value,
+                "requested_item": ", ".join(not_carried) if not_carried else None,
+                "product_assortment": _get_assortment_policy(deps.data_dir),
+                "available_categories": categories,
+                "available_brands": brands,
             },
         )
         return {
@@ -783,7 +911,12 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
     # --- Answer strictly from DB ---
     async def answer_from_db(state: OrderDeskState) -> dict[str, Any]:
         intent = state.get("intent") or Intent.OTHER.value
-        policies = load_policies(deps.data_dir)
+        # Keep stock/price/policy answers focused — don't inject alcohol disclaimer or unrelated orders.
+        policies = [
+            p
+            for p in load_policies(deps.data_dir)
+            if p.get("policy_key") != "product_assortment"
+        ]
         now_local = deps.now_fn().astimezone(deps.settings.tzinfo)
         shop = state.get("shop") or {}
         facts: dict[str, Any] = {
@@ -793,11 +926,12 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             "timezone": deps.settings.timezone,
             "today_iso": now_local.date().isoformat(),
             "current_local_time": now_local.time().isoformat(timespec="minutes"),
-            "recent_orders": state.get("recent_orders") or [],
             "catalogue": state.get("catalogue") or [],
             "policies": policies,
             "messages": state.get("messages") or [],
         }
+        if intent == Intent.ORDER_STATUS.value:
+            facts["recent_orders"] = state.get("recent_orders") or []
         composed = await deps.llm.compose_reply(
             language=state.get("language") or "en",
             goal=f"answer_{intent}_from_database_facts_only",
@@ -882,6 +1016,14 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         return {}
 
     # --- Deterministic typed routing functions (Rule 3) ---
+    def route_after_router(state: OrderDeskState) -> str:
+        lane = state.get("router_lane")
+        if lane == RouterLane.GREETING_AND_STORE_INFO.value:
+            return "handle_greeting_and_info"
+        if lane == RouterLane.GUARDRAIL_OUT_OF_SCOPE_OR_INJECTION.value:
+            return "handle_guardrail"
+        return "classify_intent"
+
     def route_after_intent(state: OrderDeskState) -> str:
         intent = state.get("intent")
         if intent in {Intent.NEW_ORDER.value, Intent.MODIFY_ORDER.value}:
@@ -958,6 +1100,9 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
     # --- Assemble StateGraph ---
     builder = StateGraph(OrderDeskState)
     builder.add_node("load_context", load_context)
+    builder.add_node("route_message", route_message_node)
+    builder.add_node("handle_greeting_and_info", handle_greeting_and_info)
+    builder.add_node("handle_guardrail", handle_guardrail)
     builder.add_node("classify_intent", classify_intent_node)
     builder.add_node("parse_order", parse_order_node)
     builder.add_node("merge_into_draft", merge_into_draft)
@@ -984,7 +1129,18 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
     builder.add_node("send_reply", send_reply)
 
     builder.add_edge(START, "load_context")
-    builder.add_edge("load_context", "classify_intent")
+    builder.add_edge("load_context", "route_message")
+    builder.add_conditional_edges(
+        "route_message",
+        route_after_router,
+        {
+            "classify_intent": "classify_intent",
+            "handle_greeting_and_info": "handle_greeting_and_info",
+            "handle_guardrail": "handle_guardrail",
+        },
+    )
+    builder.add_edge("handle_greeting_and_info", "send_reply")
+    builder.add_edge("handle_guardrail", "send_reply")
 
     builder.add_conditional_edges(
         "classify_intent",

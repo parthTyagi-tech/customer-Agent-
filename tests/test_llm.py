@@ -110,7 +110,7 @@ def _make_llm(
 
 
 def test_prompt_files_exist_and_frame_untrusted_data() -> None:
-    for name in ("classify_intent", "parse_order", "interpret_reply"):
+    for name in ("route_message", "classify_intent", "parse_order", "interpret_reply"):
         text = load_prompt(name)
         assert "<untrusted_shop_message>" in text
     compose = load_prompt("compose_reply")

@@ -19,6 +19,10 @@ class OrderDeskState(TypedDict, total=False):
     today_iso: str
 
     language: str
+    router_lane: str | None
+    guardrail_reason: str | None
+    guardrail_item: str | None
+    pre_routed_decision: dict[str, Any] | None
     intent: str | None
     intent_reason: str | None
 

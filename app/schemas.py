@@ -132,6 +132,41 @@ class IntentResult(StrictModel):
     reason: str = Field(min_length=1)
 
 
+class RouterLane(str, Enum):
+    BEVERAGE_ORDER_AND_QUERY = "beverage_order_and_query"
+    GREETING_AND_STORE_INFO = "greeting_and_store_info"
+    GUARDRAIL_OUT_OF_SCOPE_OR_INJECTION = "guardrail_out_of_scope_or_injection"
+
+
+class GuardrailReason(str, Enum):
+    NONE = "none"
+    PROMPT_INJECTION = "prompt_injection"
+    DATA_EXFILTRATION = "data_exfiltration"
+    OUT_OF_SCOPE_PRODUCT = "out_of_scope_product"
+
+
+class RouterDecision(StrictModel):
+    lane: RouterLane
+    guardrail_reason: GuardrailReason = GuardrailReason.NONE
+    language: str = Field(min_length=1)
+    requested_item: str | None = Field(default=None, min_length=1)
+    reason: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_guardrail_consistency(self) -> "RouterDecision":
+        if (
+            self.lane == RouterLane.GUARDRAIL_OUT_OF_SCOPE_OR_INJECTION
+            and self.guardrail_reason == GuardrailReason.NONE
+        ):
+            raise ValueError("guardrail lane requires a non-none guardrail_reason")
+        if (
+            self.lane != RouterLane.GUARDRAIL_OUT_OF_SCOPE_OR_INJECTION
+            and self.guardrail_reason != GuardrailReason.NONE
+        ):
+            raise ValueError("guardrail_reason must be none outside the guardrail lane")
+        return self
+
+
 class LineIssueCode(str, Enum):
     UNKNOWN_SKU = "unknown_sku"
     NOT_CARRIED = "not_carried"

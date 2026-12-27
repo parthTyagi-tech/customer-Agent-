@@ -4,9 +4,10 @@ import uuid
 
 from langgraph.types import Command
 
+from app.graph.builder import _build_catalogue_overview
 from app.graph.store import GraphDataStore, load_guest_shop_defaults, load_policies
 from app.llm.service import OrderDeskLLM
-from app.schemas import Intent
+from app.schemas import Intent, RouterLane
 from app.whatsapp.burst import BurstBatch, BurstStore
 from app.whatsapp.client import WhatsAppClient
 
@@ -47,6 +48,10 @@ def _fresh_turn_state(
         "audio_attachments": audios,
         "image_attachments": images,
         "received_at_iso": received_iso,
+        "router_lane": None,
+        "guardrail_reason": None,
+        "guardrail_item": None,
+        "pre_routed_decision": None,
         "intent": None,
         "intent_reason": None,
         "parsed_order": None,
@@ -136,6 +141,40 @@ class OrderDeskRunner:
         self._whatsapp = whatsapp
         self._data_dir = data_dir
 
+    async def _run_ephemeral_lane(
+        self,
+        *,
+        prefix: str,
+        shop_id: str,
+        batch: BurstBatch,
+        texts: list[str],
+        message_ids: list[str],
+        audios: list[dict[str, str]],
+        images: list[dict[str, str]],
+        received_iso: str,
+        pre_routed: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        eph_thread = f"{prefix}-{shop_id}-{uuid.uuid4().hex[:8]}"
+        state = _fresh_turn_state(
+            thread_id=eph_thread,
+            phone=batch.phone,
+            chat_id=batch.chat_id,
+            texts=texts,
+            message_ids=message_ids,
+            audios=audios,
+            images=images,
+            received_iso=received_iso,
+        )
+        if pre_routed is not None:
+            state["pre_routed_decision"] = pre_routed
+        result = await self._graph.ainvoke(state, {"configurable": {"thread_id": eph_thread}})
+        await self._burst_store.mark_batch_status(
+            message_ids,
+            status="processed",
+            outcome=result.get("outcome"),
+        )
+        return result
+
     async def handle_batch(self, batch: BurstBatch) -> dict[str, Any]:
         texts, audios, images, message_ids = _split_burst_inputs(batch)
         shop_id = batch.shop_id
@@ -152,52 +191,76 @@ class OrderDeskRunner:
         config = {"configurable": {"thread_id": thread_id}}
         snapshot = await self._graph.aget_state(config)
         pending = _extract_pending_interrupt(snapshot)
+        received_at = batch.items[-1].row.get("received_at")
+        received_iso = (
+            received_at.isoformat() if hasattr(received_at, "isoformat") else str(received_at)
+        )
+        assortment_policy = next(
+            (
+                str(p["body"])
+                for p in load_policies(self._data_dir)
+                if p.get("policy_key") == "product_assortment" and p.get("is_active", True) and p.get("body")
+            ),
+            None,
+        )
 
-        # Case 1: Pending staff_review interrupt — classify first so unrelated orders/queries
-        # are never trapped inside an open complaint or policy case.
+        # Case 1: Pending staff_review interrupt — run 3-lane router first so greetings,
+        # out-of-scope requests, prompt injections, queries, and new orders never get trapped.
         if pending is not None and pending.get("kind") == "staff_review":
             queue_item_id = pending.get("queue_item_id")
-            assortment_policy = next(
-                (
-                    str(p["body"])
-                    for p in load_policies(self._data_dir)
-                    if p.get("policy_key") == "product_assortment" and p.get("is_active", True) and p.get("body")
-                ),
-                None,
-            )
+            if texts:
+                catalogue = await self._graph_store.load_catalogue()
+                route = await self._llm.route_message(
+                    messages=texts,
+                    assortment_policy=assortment_policy,
+                    catalogue_overview=_build_catalogue_overview(catalogue),
+                    has_pending_order_question=False,
+                    pending_question_summary=pending.get("summary"),
+                )
+                if route.lane == RouterLane.GUARDRAIL_OUT_OF_SCOPE_OR_INJECTION:
+                    return await self._run_ephemeral_lane(
+                        prefix="grd",
+                        shop_id=shop_id,
+                        batch=batch,
+                        texts=texts,
+                        message_ids=message_ids,
+                        audios=audios,
+                        images=images,
+                        received_iso=received_iso,
+                        pre_routed=route.model_dump(mode="json"),
+                    )
+                if route.lane == RouterLane.GREETING_AND_STORE_INFO:
+                    return await self._run_ephemeral_lane(
+                        prefix="info",
+                        shop_id=shop_id,
+                        batch=batch,
+                        texts=texts,
+                        message_ids=message_ids,
+                        audios=audios,
+                        images=images,
+                        received_iso=received_iso,
+                        pre_routed=route.model_dump(mode="json"),
+                    )
+
             intent_result = await self._llm.classify_intent(
                 messages=texts,
                 current_draft=None,
                 pending_question=pending.get("summary"),
                 assortment_policy=assortment_policy,
             )
-            received_at = batch.items[-1].row.get("received_at")
-            received_iso = (
-                received_at.isoformat() if hasattr(received_at, "isoformat") else str(received_at)
-            )
 
             # Case 1a: Read-only query — answer on an ephemeral thread, keeping staff_review paused.
             if intent_result.intent in _READ_ONLY_INTENTS:
-                query_thread = f"qry-{shop_id}-{uuid.uuid4().hex[:8]}"
-                result = await self._graph.ainvoke(
-                    _fresh_turn_state(
-                        thread_id=query_thread,
-                        phone=batch.phone,
-                        chat_id=batch.chat_id,
-                        texts=texts,
-                        message_ids=message_ids,
-                        audios=audios,
-                        images=images,
-                        received_iso=received_iso,
-                    ),
-                    {"configurable": {"thread_id": query_thread}},
+                return await self._run_ephemeral_lane(
+                    prefix="qry",
+                    shop_id=shop_id,
+                    batch=batch,
+                    texts=texts,
+                    message_ids=message_ids,
+                    audios=audios,
+                    images=images,
+                    received_iso=received_iso,
                 )
-                await self._burst_store.mark_batch_status(
-                    message_ids,
-                    status="processed",
-                    outcome=result.get("outcome"),
-                )
-                return result
 
             # Case 1b: New order / modify / cancel — pin old thread on the staff case so staff
             # can still resolve it, rotate shop_threads to a fresh thread, and proceed immediately.
@@ -232,7 +295,22 @@ class OrderDeskRunner:
                 )
                 return result
 
-            # Case 1c: Follow-up / complaint / other — append to open staff case and keep paused.
+            # Case 1c: Confirm/reject while only staff_review is open — be honest that staff must review it.
+            if intent_result.intent in {Intent.CONFIRM, Intent.REJECT}:
+                composed = await self._llm.compose_reply(
+                    language=intent_result.language,
+                    goal="explain_order_is_under_staff_review_cannot_self_confirm",
+                    facts={"queue_item_id": queue_item_id},
+                )
+                await self._whatsapp.send_text(batch.chat_id, composed.text)
+                await self._burst_store.mark_batch_status(
+                    message_ids,
+                    status="queued_for_staff",
+                    outcome="staff_review_pending",
+                )
+                return {"action": "staff_review_pending", "queue_item_id": queue_item_id}
+
+            # Case 1d: Follow-up / complaint / other — append to open staff case and keep paused.
             for item in batch.items:
                 item_received = item.row.get("received_at")
                 item_received_iso = (
@@ -262,8 +340,47 @@ class OrderDeskRunner:
             )
             return {"action": "appended_to_staff_case", "queue_item_id": queue_item_id}
 
-        # Case 2: Pending shop interrupt — resume via Command(resume=...).
+        # Case 2: Pending shop interrupt (clarify / shop_confirm / confirm_cancel).
+        # Run 3-lane router on text-bearing messages first so greetings, store-info enquiries,
+        # out-of-scope product requests (e.g. beer), and prompt injections NEVER pollute or
+        # escalate the active order draft.
         if pending is not None:
+            if texts:
+                catalogue = await self._graph_store.load_catalogue()
+                route = await self._llm.route_message(
+                    messages=texts,
+                    assortment_policy=assortment_policy,
+                    catalogue_overview=_build_catalogue_overview(catalogue),
+                    has_pending_order_question=True,
+                    pending_question_summary=str(
+                        pending.get("question") or pending.get("summary") or ""
+                    ),
+                )
+                if route.lane == RouterLane.GUARDRAIL_OUT_OF_SCOPE_OR_INJECTION:
+                    return await self._run_ephemeral_lane(
+                        prefix="grd",
+                        shop_id=shop_id,
+                        batch=batch,
+                        texts=texts,
+                        message_ids=message_ids,
+                        audios=audios,
+                        images=images,
+                        received_iso=received_iso,
+                        pre_routed=route.model_dump(mode="json"),
+                    )
+                if route.lane == RouterLane.GREETING_AND_STORE_INFO:
+                    return await self._run_ephemeral_lane(
+                        prefix="info",
+                        shop_id=shop_id,
+                        batch=batch,
+                        texts=texts,
+                        message_ids=message_ids,
+                        audios=audios,
+                        images=images,
+                        received_iso=received_iso,
+                        pre_routed=route.model_dump(mode="json"),
+                    )
+
             resume_event: dict[str, Any] = {
                 "messages": texts,
                 "text": "\n".join(texts) if texts else None,
@@ -282,11 +399,7 @@ class OrderDeskRunner:
             )
             return result
 
-        # Case 3: No pending interrupt — start a clean new run (resetting stale per-turn fields).
-        received_at = batch.items[-1].row.get("received_at")
-        received_iso = (
-            received_at.isoformat() if hasattr(received_at, "isoformat") else str(received_at)
-        )
+        # Case 3: No pending interrupt — start a clean new run (graph runs 3-lane route_message).
         initial_state = _fresh_turn_state(
             thread_id=thread_id,
             phone=batch.phone,
