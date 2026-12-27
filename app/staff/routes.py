@@ -1,7 +1,9 @@
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -181,6 +183,39 @@ async def decide_case(
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
+    is_shop_registration = case.get("reason_code") == "shop_registration"
+    reg_payload: dict[str, Any] | None = None
+    if is_shop_registration and decision.action in {
+        StaffDecisionAction.APPROVE,
+        StaffDecisionAction.APPROVE_WITH_NOTE,
+    }:
+        shop_name = str(form.get("shop_name", "")).strip()
+        currency = str(form.get("currency", "")).strip().upper()
+        raw_credit = str(form.get("credit_limit", "")).strip()
+        raw_max_order = str(form.get("max_order_total", "")).strip()
+        try:
+            credit_limit = Decimal(raw_credit)
+            max_order_total = Decimal(raw_max_order)
+        except InvalidOperation:
+            return RedirectResponse(
+                url=f"/staff/cases/{item_id}?error={quote('Credit limit and max order total must be valid numbers.')}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        if not shop_name or not currency or credit_limit < 0 or max_order_total < 0:
+            return RedirectResponse(
+                url=f"/staff/cases/{item_id}?error={quote('Shop name, currency, and non-negative limits are required.')}",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        reg_payload = {
+            "shop_id": f"SHP-{uuid.uuid4().hex[:8].upper()}",
+            "phone": str(case["phone"]),
+            "chat_id": case.get("chat_id"),
+            "shop_name": shop_name,
+            "currency": currency,
+            "credit_limit": credit_limit,
+            "max_order_total": max_order_total,
+        }
+
     # Double-submission guard: atomic DB claim on open/in_review only.
     new_status = "rejected" if decision.action == StaffDecisionAction.REJECT else "resolved"
     claimed = await store.claim_and_resolve_case(
@@ -193,6 +228,28 @@ async def decide_case(
     if claimed is None:
         return RedirectResponse(
             url=f"/staff/cases/{item_id}?notice=already_handled",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    if is_shop_registration:
+        if reg_payload is not None:
+            activated = await store.create_shop_from_registration(**reg_payload)
+            wa_client = getattr(request.app.state, "whatsapp_client", None)
+            chat_id = reg_payload.get("chat_id") or activated.get("chat_id")
+            if wa_client is not None and chat_id:
+                welcome = decision.reply_text or (
+                    f"Your shop '{activated['shop_name']}' is now registered and active. "
+                    "You can send your order or ask about stock and prices anytime."
+                )
+                try:
+                    await wa_client.send_text(str(chat_id), welcome)
+                except Exception as exc:  # noqa: BLE001 — never hide send failure from staff
+                    return RedirectResponse(
+                        url=f"/staff/cases/{item_id}?error={quote(f'Shop activated, but WhatsApp notification failed: {exc}')}",
+                        status_code=status.HTTP_303_SEE_OTHER,
+                    )
+        return RedirectResponse(
+            url=f"/staff/cases/{item_id}?notice=decision_saved",
             status_code=status.HTTP_303_SEE_OTHER,
         )
 

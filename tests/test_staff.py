@@ -402,3 +402,53 @@ async def test_wa_qr_page_and_svg_require_auth_and_render_safely() -> None:
     assert r_svg.headers["x-content-type-options"] == "nosniff"
     assert "sandbox" in r_svg.headers["content-security-policy"]
     assert r_svg.text.startswith("<svg ")
+
+
+async def test_approve_shop_registration_creates_shop_and_notifies_whatsapp() -> None:
+    store = InMemoryStaffStore()
+    created_shops: list[dict[str, Any]] = []
+
+    async def create_shop_from_registration(**kwargs: Any) -> dict[str, Any]:
+        created_shops.append(kwargs)
+        return dict(kwargs)
+
+    store.create_shop_from_registration = create_shop_from_registration  # type: ignore[attr-defined]
+    store.queue = [
+        {
+            "id": 170,
+            "status": "open",
+            "reason_code": "shop_registration",
+            "summary": "New shop registration request: Arvendra Cola",
+            "phone": "+919457394775",
+            "chat_id": "919457394775@s.whatsapp.net",
+            "shop_id": None,
+            "details_json": {"submitted_shop_name": "Arvendra Cola"},
+            "created_at": NOW_UTC,
+        }
+    ]
+    wa = FakeWhatsApp()
+    app = _make_app(store, whatsapp_client=wa)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            page = await client.get("/staff/cases/170", auth=STAFF_AUTH)
+            resp = await client.post(
+                "/staff/cases/170/decide",
+                auth=STAFF_AUTH,
+                data={
+                    "action": "approve",
+                    "shop_name": "Arvendra Cola",
+                    "currency": "INR",
+                    "credit_limit": "25000",
+                    "max_order_total": "10000",
+                },
+                follow_redirects=False,
+            )
+
+    assert page.status_code == 200
+    assert "Shop Registration Details" in page.text
+    assert resp.status_code == 303 and "decision_saved" in resp.headers["location"]
+    assert len(created_shops) == 1
+    assert created_shops[0]["shop_name"] == "Arvendra Cola"
+    assert created_shops[0]["phone"] == "+919457394775"
+    assert len(wa.sent) == 1
+    assert "Arvendra Cola" in wa.sent[0][1]

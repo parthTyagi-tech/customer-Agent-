@@ -163,6 +163,14 @@ class InMemoryGraphStore:
     async def load_shop_by_phone(self, phone: str) -> dict[str, Any] | None:
         return self.shops.get(phone)
 
+    async def has_open_registration(self, phone: str) -> bool:
+        return any(
+            item.get("phone") == phone
+            and item.get("reason_code") == "shop_registration"
+            and item.get("status", "open") in {"open", "in_review"}
+            for item in self.staff_queue
+        )
+
     async def get_or_open_thread_id(self, shop_id: str) -> str:
         if shop_id not in self.threads:
             self.threads[shop_id] = f"ord-{shop_id}-{uuid.uuid4().hex[:8]}"
@@ -692,3 +700,63 @@ async def test_async_postgres_saver_persists_and_resumes_across_recompile() -> N
             await conn.execute("DELETE FROM checkpoints WHERE thread_id = %s", (thread_id,))
     finally:
         await pool.close()
+
+
+async def test_registration_deduplicates_name_and_skips_reask_when_open() -> None:
+    store = InMemoryGraphStore(shops={})
+    wa = FakeWhatsApp()
+    llm = FakeLLM()
+    deps = GraphDeps(
+        store=store,
+        llm=llm,
+        whatsapp=wa,
+        settings=_settings(),
+        now_fn=lambda: datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc),
+    )
+    graph = build_order_desk_graph(deps, checkpointer=MemorySaver())
+    phone = "+919999999999"
+    chat_id = "919999999999@s.whatsapp.net"
+    config = {"configurable": {"thread_id": f"reg-{phone}"}}
+
+    paused = await graph.ainvoke(
+        {
+            "thread_id": f"reg-{phone}",
+            "phone": phone,
+            "chat_id": chat_id,
+            "messages": ["Hello do you have cola"],
+            "message_ids": ["MR-1"],
+            "audio_attachments": [],
+            "image_attachments": [],
+            "received_at_iso": "2026-12-27T07:56:00+00:00",
+        },
+        config,
+    )
+    assert "__interrupt__" in paused
+    assert llm.compose_goals[-1] == "ask_new_shop_name_to_register"
+
+    # Resume with BOTH text and messages set (same shape as OrderDeskRunner).
+    resumed = await graph.ainvoke(
+        Command(resume={"text": "Arvendra Cola", "messages": ["Arvendra Cola"]}),
+        config,
+    )
+    assert resumed["outcome"] == "staff_queue"
+    assert len(store.staff_queue) == 1
+    assert store.staff_queue[0]["details"]["submitted_shop_name"] == "Arvendra Cola"
+
+    # Subsequent message while registration is still open must NOT re-ask for shop name.
+    second = await graph.ainvoke(
+        {
+            "thread_id": f"reg-{phone}",
+            "phone": phone,
+            "chat_id": chat_id,
+            "messages": ["Do you have cola?"],
+            "message_ids": ["MR-2"],
+            "audio_attachments": [],
+            "image_attachments": [],
+            "received_at_iso": "2026-12-27T07:57:00+00:00",
+        },
+        {"configurable": {"thread_id": f"reg-{phone}"}},
+    )
+    assert "__interrupt__" not in second
+    assert second["outcome"] == "staff_queue"
+    assert llm.compose_goals[-1] == "registration_already_pending_staff_review"

@@ -1127,6 +1127,74 @@ async def find_open_staff_item_for_shop(
     return await cur.fetchone()
 
 
+async def find_open_registration_for_phone(
+    conn: psycopg.AsyncConnection,
+    phone: str,
+) -> dict[str, Any] | None:
+    cur = await conn.execute(
+        """
+        SELECT * FROM staff_queue
+        WHERE phone = %s
+          AND reason_code = 'shop_registration'
+          AND status IN ('open', 'in_review')
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        """,
+        (phone,),
+    )
+    return await cur.fetchone()
+
+
+async def create_or_activate_shop(
+    conn: psycopg.AsyncConnection,
+    *,
+    shop_id: str,
+    phone: str,
+    chat_id: str | None,
+    shop_name: str,
+    currency: str,
+    credit_limit: Decimal,
+    max_order_total: Decimal,
+) -> dict[str, Any]:
+    """Create a new active shop or reactivate an existing shop with the same phone."""
+    existing = await get_shop_by_phone(conn, phone)
+    if existing is not None:
+        cur = await conn.execute(
+            """
+            UPDATE shops
+            SET shop_name = %s,
+                chat_id = COALESCE(%s, chat_id),
+                currency = %s,
+                credit_limit = %s,
+                max_order_total = %s,
+                is_active = TRUE,
+                can_order = TRUE,
+                updated_at = NOW()
+            WHERE shop_id = %s
+            RETURNING *
+            """,
+            (shop_name, chat_id, currency, credit_limit, max_order_total, existing["shop_id"]),
+        )
+        row = await cur.fetchone()
+        assert row is not None
+        return row
+    return await upsert_shop(
+        conn,
+        {
+            "shop_id": shop_id,
+            "shop_name": shop_name,
+            "phone": phone,
+            "chat_id": chat_id,
+            "currency": currency,
+            "credit_limit": credit_limit,
+            "max_order_total": max_order_total,
+            "balance_due": Decimal("0.00"),
+            "is_active": True,
+            "can_order": True,
+        },
+    )
+
+
 async def append_staff_case_message(
     conn: psycopg.AsyncConnection,
     queue_item_id: int,

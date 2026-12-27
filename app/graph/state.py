@@ -44,6 +44,7 @@ class OrderDeskState(TypedDict, total=False):
     validation_issues: list[dict[str, Any]]
     clarify_rounds: int
     pending_question: str | None
+    registration_already_pending: bool
     allowed_sku_ids: list[str] | None
     cancel_target_order_id: str | None
     staff_queue_item_id: int | None

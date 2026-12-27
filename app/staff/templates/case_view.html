@@ -71,33 +71,53 @@
 <section class="card">
   <h2>Review & Decide</h2>
   <form method="post" action="/staff/cases/{{ case.id }}/decide" onsubmit="this.querySelectorAll('button').forEach(b=>b.disabled=true)">
-    <h3>Parsed Lines</h3>
-    <div class="lines-editor">
-      {% for line in parsed_lines %}
+    {% if case.reason_code == 'shop_registration' %}
+      <h3>Shop Registration Details</h3>
+      <label class="field">
+        <span>Shop Name</span>
+        <input type="text" name="shop_name" value="{{ details.submitted_shop_name or '' }}" required>
+      </label>
+      <label class="field">
+        <span>Currency</span>
+        <input type="text" name="currency" value="{{ catalogue[0].currency if catalogue else '' }}" required>
+      </label>
+      <label class="field">
+        <span>Credit Limit</span>
+        <input type="number" step="0.01" min="0" name="credit_limit" required placeholder="e.g. 25000">
+      </label>
+      <label class="field">
+        <span>Max Order Total</span>
+        <input type="number" step="0.01" min="0" name="max_order_total" required placeholder="e.g. 10000">
+      </label>
+    {% else %}
+      <h3>Parsed Lines</h3>
+      <div class="lines-editor">
+        {% for line in parsed_lines %}
+          <div class="line-row">
+            <select name="sku_id">
+              {% for p in catalogue %}
+                <option value="{{ p.sku_id }}" {% if p.sku_id == line.sku_id %}selected{% endif %}>
+                  {{ p.sku_id }} — {{ p.name }} ({{ p.pack_size }})
+                </option>
+              {% endfor %}
+            </select>
+            <input type="number" name="quantity" min="1" value="{{ line.quantity }}" aria-label="Quantity">
+            <label class="remove-check">
+              <input type="checkbox" name="remove_index" value="{{ loop.index0 }}"> Remove
+            </label>
+          </div>
+        {% endfor %}
         <div class="line-row">
           <select name="sku_id">
+            <option value="">+ Add SKU (optional)</option>
             {% for p in catalogue %}
-              <option value="{{ p.sku_id }}" {% if p.sku_id == line.sku_id %}selected{% endif %}>
-                {{ p.sku_id }} — {{ p.name }} ({{ p.pack_size }})
-              </option>
+              <option value="{{ p.sku_id }}">{{ p.sku_id }} — {{ p.name }} ({{ p.pack_size }})</option>
             {% endfor %}
           </select>
-          <input type="number" name="quantity" min="1" value="{{ line.quantity }}" aria-label="Quantity">
-          <label class="remove-check">
-            <input type="checkbox" name="remove_index" value="{{ loop.index0 }}"> Remove
-          </label>
+          <input type="number" name="quantity" min="1" placeholder="Qty" aria-label="New quantity">
         </div>
-      {% endfor %}
-      <div class="line-row">
-        <select name="sku_id">
-          <option value="">+ Add SKU (optional)</option>
-          {% for p in catalogue %}
-            <option value="{{ p.sku_id }}">{{ p.sku_id }} — {{ p.name }} ({{ p.pack_size }})</option>
-          {% endfor %}
-        </select>
-        <input type="number" name="quantity" min="1" placeholder="Qty" aria-label="New quantity">
       </div>
-    </div>
+    {% endif %}
 
     <label class="field">
       <span>Internal note</span>

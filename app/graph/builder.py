@@ -81,11 +81,11 @@ def _extract_resume_inputs(
     if not resume_event:
         return [], []
     texts: list[str] = []
-    if isinstance(resume_event.get("text"), str) and resume_event["text"].strip():
-        texts.append(resume_event["text"].strip())
     for item in resume_event.get("messages") or []:
         if isinstance(item, str) and item.strip():
             texts.append(item.strip())
+    if not texts and isinstance(resume_event.get("text"), str) and resume_event["text"].strip():
+        texts.append(resume_event["text"].strip())
     audios = _decode_attachments(resume_event.get("audio_attachments"))
     return texts, audios
 
@@ -233,6 +233,19 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
 
     # --- Unknown phone registration flow ---
     async def prepare_register(state: OrderDeskState) -> dict[str, Any]:
+        already_pending = await deps.store.has_open_registration(state["phone"])
+        if already_pending:
+            reply = await deps.llm.compose_reply(
+                language=state.get("language") or "en",
+                goal="registration_already_pending_staff_review",
+                facts={"phone": state["phone"]},
+            )
+            await deps.whatsapp.send_text(state["chat_id"], reply.text)
+            return {
+                "pending_question": None,
+                "registration_already_pending": True,
+                "outcome": "staff_queue",
+            }
         reply = await deps.llm.compose_reply(
             language=state.get("language") or "en",
             goal="ask_new_shop_name_to_register",
@@ -241,6 +254,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         await deps.whatsapp.send_text(state["chat_id"], reply.text)
         return {
             "pending_question": reply.text,
+            "registration_already_pending": False,
             "outcome": "awaiting_user",
         }
 
@@ -264,7 +278,11 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             order_id=None,
             reason_code="shop_registration",
             summary=f"New shop registration request: {submitted_name}",
-            details={"phone": state["phone"], "submitted_shop_name": submitted_name},
+            details={
+                "phone": state["phone"],
+                "submitted_shop_name": submitted_name,
+                "messages": list(state.get("messages") or []) + texts,
+            },
         )
         composed = await deps.llm.compose_reply(
             language=state.get("language") or "en",
@@ -836,6 +854,9 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
     def route_after_load(state: OrderDeskState) -> str:
         return "classify_intent" if state.get("is_registered_shop") else "prepare_register"
 
+    def route_after_prepare_register(state: OrderDeskState) -> str:
+        return END if state.get("registration_already_pending") else "await_register_reply"
+
     def route_after_intent(state: OrderDeskState) -> str:
         intent = state.get("intent")
         if intent in {Intent.NEW_ORDER.value, Intent.MODIFY_ORDER.value}:
@@ -940,7 +961,11 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         route_after_load,
         {"classify_intent": "classify_intent", "prepare_register": "prepare_register"},
     )
-    builder.add_edge("prepare_register", "await_register_reply")
+    builder.add_conditional_edges(
+        "prepare_register",
+        route_after_prepare_register,
+        {END: END, "await_register_reply": "await_register_reply"},
+    )
     builder.add_edge("await_register_reply", "submit_registration")
     builder.add_edge("submit_registration", "send_reply")
 

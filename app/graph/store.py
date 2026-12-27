@@ -12,6 +12,7 @@ from app.db.repository import (
     enqueue_staff_item,
     find_latest_cancellable_order,
     find_latest_dispatched_order,
+    find_open_registration_for_phone,
     find_open_staff_item_for_shop,
     get_shop_by_phone,
     get_usual_qty_by_sku,
@@ -28,6 +29,8 @@ from app.graph.threads import get_or_open_thread
 
 class GraphDataStore(Protocol):
     async def load_shop_by_phone(self, phone: str) -> dict[str, Any] | None: ...
+
+    async def has_open_registration(self, phone: str) -> bool: ...
 
     async def get_or_open_thread_id(self, shop_id: str) -> str: ...
 
@@ -129,6 +132,11 @@ class PostgresGraphDataStore:
     async def load_shop_by_phone(self, phone: str) -> dict[str, Any] | None:
         async with self._pool.connection() as conn:
             return await get_shop_by_phone(conn, phone)
+
+    async def has_open_registration(self, phone: str) -> bool:
+        async with self._pool.connection() as conn:
+            row = await find_open_registration_for_phone(conn, phone)
+        return row is not None
 
     async def get_or_open_thread_id(self, shop_id: str) -> str:
         async with self._pool.connection() as conn:

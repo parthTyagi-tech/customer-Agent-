@@ -6,6 +6,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from app.db.repository import (
     claim_and_resolve_staff_item,
+    create_or_activate_shop,
     get_case_media,
     get_inbound_message,
     get_open_thread_for_shop,
@@ -76,6 +77,18 @@ class StaffDashboardStore(Protocol):
         *,
         staff_user: str,
     ) -> dict[str, Any] | None: ...
+
+    async def create_shop_from_registration(
+        self,
+        *,
+        shop_id: str,
+        phone: str,
+        chat_id: str | None,
+        shop_name: str,
+        currency: str,
+        credit_limit: Decimal,
+        max_order_total: Decimal,
+    ) -> dict[str, Any]: ...
 
 
 class PostgresStaffDashboardStore:
@@ -185,3 +198,27 @@ class PostgresStaffDashboardStore:
     ) -> dict[str, Any] | None:
         async with self._pool.connection() as conn:
             return await mark_order_dispatched(conn, order_id, staff_user=staff_user)
+
+    async def create_shop_from_registration(
+        self,
+        *,
+        shop_id: str,
+        phone: str,
+        chat_id: str | None,
+        shop_name: str,
+        currency: str,
+        credit_limit: Decimal,
+        max_order_total: Decimal,
+    ) -> dict[str, Any]:
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                return await create_or_activate_shop(
+                    conn,
+                    shop_id=shop_id,
+                    phone=phone,
+                    chat_id=chat_id,
+                    shop_name=shop_name,
+                    currency=currency,
+                    credit_limit=credit_limit,
+                    max_order_total=max_order_total,
+                )
