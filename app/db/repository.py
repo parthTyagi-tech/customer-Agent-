@@ -423,7 +423,19 @@ async def list_recent_orders_for_shop(
         """,
         (shop_id, limit),
     )
-    return await cur.fetchall()
+    orders = await cur.fetchall()
+    for order in orders:
+        lines_cur = await conn.execute(
+            """
+            SELECT sku_id, product_name, pack_size, quantity, unit
+            FROM order_lines
+            WHERE order_id = %s
+            ORDER BY line_no ASC
+            """,
+            (order["order_id"],),
+        )
+        order["lines"] = await lines_cur.fetchall()
+    return orders
 
 
 async def append_order_event(

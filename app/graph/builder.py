@@ -712,6 +712,11 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             "candidate_products": candidate_details,
             "delivery_date": state.get("delivery_date"),
             "cutoff_note": state.get("cutoff_note"),
+            "notes": state.get("notes"),
+            "has_past_orders": any(
+                o.get("status") in {"confirmed", "dispatched"} and bool(o.get("lines"))
+                for o in (state.get("recent_orders") or [])
+            ),
         }
         if not candidate_details:
             clarify_facts["available_brands"] = brands
@@ -752,6 +757,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             image_attachments=images,
             allowed_sku_ids=state.get("allowed_sku_ids"),
             current_draft=_draft_from_state(state),
+            previous_language=state.get("language"),
         )
         keep_media = reply.kind in {ReplyKind.CORRECTION, ReplyKind.NEW_REQUEST}
         return {
@@ -835,6 +841,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             audio_attachments=audios,
             image_attachments=images,
             current_draft=_draft_from_state(state),
+            previous_language=state.get("language"),
         )
 
         is_stale = False

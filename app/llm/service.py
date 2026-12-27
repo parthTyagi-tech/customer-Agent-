@@ -272,6 +272,7 @@ class OrderDeskLLM:
         image_attachments: Sequence[MediaAttachment] = (),
         allowed_sku_ids: Sequence[str] | None = None,
         current_draft: OrderDraft | None = None,
+        previous_language: str | None = None,
     ) -> ReplyInterpretation:
         system_prompt = load_prompt("interpret_reply", self._prompts_dir)
         allowed_set = set(allowed_sku_ids) if allowed_sku_ids is not None else None
@@ -279,6 +280,7 @@ class OrderDeskLLM:
             "pending_question": pending_question,
             "allowed_sku_ids": list(allowed_sku_ids) if allowed_sku_ids is not None else None,
             "current_draft": current_draft.model_dump(mode="json") if current_draft else None,
+            "previous_language": previous_language,
         }
         untrusted = {
             "text_messages": list(text_messages),

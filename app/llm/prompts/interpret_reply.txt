@@ -12,4 +12,11 @@ Given the pending question, optional allowed choice SKU IDs, optional current dr
 - new_request: introducing a different order, a photo of an order list, or a new spoken/typed order request instead of answering the pending question
 - unclear: ambiguous, contradictory, or unintelligible reply
 
-If audio or image is attached, read/listen to it directly in **any language, script, or code-mixed style**, include a faithful `transcript`, and always detect `language` from the latest audio/image/text (never keep a previous language if the shop wrote or spoke in a different language). Only return a `selected_sku_id` that exists in `allowed_sku_ids` when provided.
+If audio or image is attached, read/listen to it directly in **any language, script, or code-mixed style**, include a faithful `transcript`.
+
+LANGUAGE & SCRIPT CONSISTENCY:
+- `previous_language` is the language/script already in use in this conversation.
+- If the reply is only a digit/option number (`"1"`, `"2"`), symbol, or short/code-mixed affirmation or tweak (e.g. `"ok"`, `"yes"`, `"haan, but make it 4"`), **KEEP `previous_language`** rather than flipping scripts or languages!
+- Only switch `language` when the shop clearly writes or speaks a full message in a different language or script. Distinguish Romanized Hindi (`"hinglish"`, e.g. `"Bhai 5 cola bhej do"`) from Devanagari Hindi (`"hi"`).
+
+Only return a `selected_sku_id` that exists in `allowed_sku_ids` when provided.

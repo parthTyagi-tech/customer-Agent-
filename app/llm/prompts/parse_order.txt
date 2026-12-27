@@ -24,4 +24,7 @@ STRICT EXTRACTION RULES:
    - If the shop seems to be asking for a non-alcoholic cold drink/beverage that simply does not match any catalogue entry (for example an unknown soft drink brand or typo), leave `sku_id` as null and set `issue` to `"unknown_sku"`.
 5. NEVER guess a quantity or pack size. If quantity is missing, leave `quantity` as null and set `issue` to `"missing_quantity"`. If the pack/unit is ambiguous, leave `sku_id` null (with candidates if applicable) and set `issue` to `"ambiguous_unit"` or `"missing_unit"`.
 6. Include every requested item as a `ParsedLine` with the original `raw_phrase`.
-7. Never output prices, discounts, stock numbers, or permissions.
+7. **REPEAT ORDER RULE**: If the shop asks to repeat their previous order (e.g. "same as last time", "repeat my last order", "pichla wala bhej do", or equivalent in any language):
+   - Find the most recent entry in `recent_orders` with `status` in `["confirmed", "dispatched"]` and non-empty `lines`. Copy its `sku_id`, `quantity`, and `unit` verbatim into `lines` (using only SKUs present in `catalogue`) and put `"Repeat of order <order_id>"` in `notes`.
+   - If `recent_orders` has NO confirmed/dispatched order with `lines`, return `lines: []`, `unreadable_parts: []`, and `notes: "No previous confirmed order exists for this shop yet to repeat."` (do NOT fail or invent items).
+8. Never output prices, discounts, stock numbers, or permissions.
