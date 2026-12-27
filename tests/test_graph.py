@@ -900,3 +900,56 @@ async def test_three_lane_router_greeting_out_of_scope_and_zero_leak_injection()
     assert llm.compose_goals[-1] == "refuse_prompt_injection_or_exfiltration"
     assert llm.compose_facts[-1] == {"guardrail_reason": "prompt_injection"}
     assert store.staff_queue == []
+
+
+async def test_voice_note_routes_and_preserves_transcript_across_lanes() -> None:
+    import base64
+
+    store = InMemoryGraphStore()
+    wa = FakeWhatsApp()
+    audio_b64 = base64.b64encode(b"ogg-voice-bytes").decode("ascii")
+    llm = FakeLLM(
+        routes=[
+            RouterDecision(
+                lane=RouterLane.BEVERAGE_ORDER_AND_QUERY,
+                guardrail_reason=GuardrailReason.NONE,
+                language="en",
+                transcript="two orange drinks of 12 tetra packs please",
+                reason="spoken drink order",
+            ),
+        ],
+        intents=[
+            IntentResult(
+                intent=Intent.NEW_ORDER,
+                language="en",
+                transcript="two orange drinks of 12 tetra packs please",
+                reason="spoken drink order",
+            ),
+        ],
+        parsed_orders=[
+            ParsedOrder(
+                lines=[ParsedLine(raw_phrase="2 orange drinks 12 tetra packs", sku_id="COLA-300", quantity=2, unit="case")],
+                transcript="two orange drinks of 12 tetra packs please",
+            ),
+        ],
+    )
+    graph = build_order_desk_graph(
+        GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(), now_fn=lambda: datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc)),
+        checkpointer=MemorySaver(),
+    )
+    res = await graph.ainvoke(
+        {
+            "thread_id": "thr-voice-1",
+            "phone": "+910000000001",
+            "chat_id": "910000000001@s.whatsapp.net",
+            "messages": [],
+            "message_ids": ["MV-1"],
+            "audio_attachments": [{"base64": audio_b64, "mime_type": "audio/ogg"}],
+            "image_attachments": [],
+            "received_at_iso": "2026-12-27T10:00:00+00:00",
+        },
+        {"configurable": {"thread_id": "thr-voice-1"}},
+    )
+    assert res["__interrupt__"][0].value["kind"] == "shop_confirm"
+    assert res["messages"] == ["two orange drinks of 12 tetra packs please"]
+    assert res["audio_attachments"] == []

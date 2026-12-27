@@ -276,12 +276,15 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             "draft_version": state.get("draft_version", 0),
         }
 
-    # --- 3-Lane Front-Door LLM Router ---
+    # --- 3-Lane Front-Door LLM Router (supports text, voice notes & images natively) ---
     async def route_message_node(state: OrderDeskState) -> dict[str, Any]:
         pre_routed = state.get("pre_routed_decision")
+        existing_texts = [m for m in (state.get("messages") or []) if isinstance(m, str) and m.strip()]
         if pre_routed:
             decision = RouterDecision.model_validate(pre_routed)
+            updated_messages = existing_texts or ([decision.transcript] if decision.transcript else [])
             return {
+                "messages": updated_messages,
                 "router_lane": decision.lane.value,
                 "guardrail_reason": decision.guardrail_reason.value,
                 "guardrail_item": decision.requested_item,
@@ -289,24 +292,20 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
                 "pre_routed_decision": None,
             }
 
-        texts = [m for m in (state.get("messages") or []) if isinstance(m, str) and m.strip()]
-        has_media = bool(state.get("audio_attachments") or state.get("image_attachments"))
-        if not texts and has_media:
-            # Audio/image with no text goes directly to native multimodal Lane 1 order parsing.
-            return {
-                "router_lane": RouterLane.BEVERAGE_ORDER_AND_QUERY.value,
-                "guardrail_reason": GuardrailReason.NONE.value,
-                "guardrail_item": None,
-            }
-
+        audios = _decode_attachments(state.get("audio_attachments"))
+        images = _decode_attachments(state.get("image_attachments"))
         decision = await deps.llm.route_message(
-            messages=texts,
+            messages=existing_texts,
+            audio_attachments=audios,
+            image_attachments=images,
             assortment_policy=_get_assortment_policy(deps.data_dir),
             catalogue_overview=_build_catalogue_overview(state.get("catalogue") or []),
             has_pending_order_question=bool(state.get("pending_question")),
             pending_question_summary=state.get("pending_question"),
         )
+        updated_messages = existing_texts or ([decision.transcript] if decision.transcript else [])
         return {
+            "messages": updated_messages,
             "router_lane": decision.lane.value,
             "guardrail_reason": decision.guardrail_reason.value,
             "guardrail_item": decision.requested_item,
@@ -334,6 +333,8 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         )
         return {
             "reply_text": composed.text,
+            "audio_attachments": [],
+            "image_attachments": [],
             "outcome": "answered_question",
         }
 
@@ -352,6 +353,8 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             )
             return {
                 "reply_text": composed.text,
+                "audio_attachments": [],
+                "image_attachments": [],
                 "outcome": "answered_question",
             }
 
@@ -369,18 +372,27 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         )
         return {
             "reply_text": composed.text,
+            "audio_attachments": [],
+            "image_attachments": [],
             "outcome": "answered_question",
         }
 
-    # --- Lane 1 Intent classification ---
+    # --- Lane 1 Intent classification (supports text, voice notes & images natively) ---
     async def classify_intent_node(state: OrderDeskState) -> dict[str, Any]:
+        existing_texts = [m for m in (state.get("messages") or []) if isinstance(m, str) and m.strip()]
+        audios = _decode_attachments(state.get("audio_attachments"))
+        images = _decode_attachments(state.get("image_attachments"))
         result = await deps.llm.classify_intent(
-            messages=state.get("messages") or [],
+            messages=existing_texts,
+            audio_attachments=audios,
+            image_attachments=images,
             current_draft=_draft_from_state(state),
             pending_question=state.get("pending_question"),
             assortment_policy=_get_assortment_policy(deps.data_dir),
         )
+        updated_messages = existing_texts or ([result.transcript] if result.transcript else [])
         return {
+            "messages": updated_messages,
             "intent": result.intent.value,
             "intent_reason": result.reason,
             "language": result.language,
@@ -963,6 +975,8 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         )
         return {
             "reply_text": composed.text,
+            "audio_attachments": [],
+            "image_attachments": [],
             "outcome": "answered_question",
         }
 

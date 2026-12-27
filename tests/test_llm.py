@@ -134,12 +134,50 @@ async def test_classify_intent_uses_fast_model_and_logs(caplog: pytest.LogCaptur
 
     assert result == expected
     assert factory.requested == [("fast-model", IntentResult)]
-    human_content = factory.runnables[("fast-model", IntentResult)].calls[0][1].content
-    assert "<untrusted_shop_message>" in human_content
-    assert "Which pack size?" in human_content
+    human_blocks = factory.runnables[("fast-model", IntentResult)].calls[0][1].content
+    human_text = "".join(b["text"] for b in human_blocks if b["type"] == "text")
+    assert "<untrusted_shop_message>" in human_text
+    assert "Which pack size?" in human_text
     assert "model=fast-model" in caplog.text
     assert "latency_ms=" in caplog.text
     assert "new_order" in caplog.text
+
+
+async def test_route_message_and_classify_intent_send_audio_blocks() -> None:
+    from app.schemas import GuardrailReason, RouterDecision, RouterLane
+
+    audio_bytes = b"fake-voice-note-ogg"
+    route_expected = RouterDecision(
+        lane=RouterLane.BEVERAGE_ORDER_AND_QUERY,
+        guardrail_reason=GuardrailReason.NONE,
+        language="en",
+        transcript="two orange drinks of 12 tetra packs",
+        reason="spoken drink order",
+    )
+    intent_expected = IntentResult(
+        intent=Intent.NEW_ORDER,
+        language="en",
+        transcript="two orange drinks of 12 tetra packs",
+        reason="spoken drink order",
+    )
+    factory = FakeModelFactory(
+        {
+            ("fast-model", RouterDecision): [route_expected],
+            ("fast-model", IntentResult): [intent_expected],
+        }
+    )
+    llm = _make_llm(factory)
+    audio = MediaAttachment(data=audio_bytes, mime_type="audio/ogg")
+
+    route_res = await llm.route_message(messages=[], audio_attachments=[audio])
+    intent_res = await llm.classify_intent(messages=[], audio_attachments=[audio])
+
+    assert route_res == route_expected
+    assert intent_res == intent_expected
+    route_blocks = factory.runnables[("fast-model", RouterDecision)].calls[0][1].content
+    intent_blocks = factory.runnables[("fast-model", IntentResult)].calls[0][1].content
+    assert next(b for b in route_blocks if b["type"] == "audio")["mime_type"] == "audio/ogg"
+    assert next(b for b in intent_blocks if b["type"] == "audio")["mime_type"] == "audio/ogg"
 
 
 async def test_parse_order_uses_main_model_multimodal_blocks_and_caps_recent_orders(

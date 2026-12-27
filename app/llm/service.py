@@ -122,52 +122,80 @@ class OrderDeskLLM:
         self,
         *,
         messages: Sequence[str],
+        audio_attachments: Sequence[MediaAttachment] = (),
+        image_attachments: Sequence[MediaAttachment] = (),
         assortment_policy: str | None = None,
         catalogue_overview: Sequence[dict[str, str]] = (),
         has_pending_order_question: bool = False,
         pending_question_summary: str | None = None,
     ) -> RouterDecision:
         system_prompt = load_prompt("route_message", self._prompts_dir)
-        payload = {
-            "messages": list(messages),
+        context = {
             "assortment_policy": assortment_policy,
             "catalogue_overview": list(catalogue_overview),
             "has_pending_order_question": has_pending_order_question,
             "pending_question_summary": pending_question_summary,
         }
-        human = HumanMessage(
-            content=f"<untrusted_shop_message>\n{_to_json(payload)}\n</untrusted_shop_message>"
-        )
+        untrusted = {
+            "messages": list(messages),
+            "audio_count": len(audio_attachments),
+            "image_count": len(image_attachments),
+        }
+        content_blocks: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"CONTEXT:\n{_to_json(context)}\n\n"
+                    f"<untrusted_shop_message>\n{_to_json(untrusted)}\n"
+                ),
+            }
+        ]
+        content_blocks.extend(_build_media_blocks(audio_attachments, image_attachments))
+        content_blocks.append({"type": "text", "text": "\n</untrusted_shop_message>"})
         return await self._invoke_with_retry(
             task="route_message",
             model_name=self._model_fast,
             schema=RouterDecision,
-            messages=[SystemMessage(content=system_prompt), human],
+            messages=[SystemMessage(content=system_prompt), HumanMessage(content=content_blocks)],
         )
 
     async def classify_intent(
         self,
         *,
         messages: Sequence[str],
+        audio_attachments: Sequence[MediaAttachment] = (),
+        image_attachments: Sequence[MediaAttachment] = (),
         current_draft: OrderDraft | None = None,
         pending_question: str | None = None,
         assortment_policy: str | None = None,
     ) -> IntentResult:
         system_prompt = load_prompt("classify_intent", self._prompts_dir)
-        payload = {
-            "messages": list(messages),
+        context = {
             "current_draft": current_draft.model_dump(mode="json") if current_draft else None,
             "pending_question": pending_question,
             "assortment_policy": assortment_policy,
         }
-        human = HumanMessage(
-            content=f"<untrusted_shop_message>\n{_to_json(payload)}\n</untrusted_shop_message>"
-        )
+        untrusted = {
+            "messages": list(messages),
+            "audio_count": len(audio_attachments),
+            "image_count": len(image_attachments),
+        }
+        content_blocks: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"CONTEXT:\n{_to_json(context)}\n\n"
+                    f"<untrusted_shop_message>\n{_to_json(untrusted)}\n"
+                ),
+            }
+        ]
+        content_blocks.extend(_build_media_blocks(audio_attachments, image_attachments))
+        content_blocks.append({"type": "text", "text": "\n</untrusted_shop_message>"})
         return await self._invoke_with_retry(
             task="classify_intent",
             model_name=self._model_fast,
             schema=IntentResult,
-            messages=[SystemMessage(content=system_prompt), human],
+            messages=[SystemMessage(content=system_prompt), HumanMessage(content=content_blocks)],
         )
 
     async def parse_order(

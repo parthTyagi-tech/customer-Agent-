@@ -4,7 +4,7 @@ import uuid
 
 from langgraph.types import Command
 
-from app.graph.builder import _build_catalogue_overview
+from app.graph.builder import _build_catalogue_overview, _decode_attachments
 from app.graph.store import GraphDataStore, load_guest_shop_defaults, load_policies
 from app.llm.service import OrderDeskLLM
 from app.schemas import Intent, RouterLane
@@ -204,28 +204,35 @@ class OrderDeskRunner:
             None,
         )
 
-        # Case 1: Pending staff_review interrupt — run 3-lane router first so greetings,
-        # out-of-scope requests, prompt injections, queries, and new orders never get trapped.
+        # Case 1: Pending staff_review interrupt — run 3-lane router first (text, voice notes & images)
+        # so greetings, out-of-scope requests, prompt injections, queries, and new orders never get trapped.
         if pending is not None and pending.get("kind") == "staff_review":
             queue_item_id = pending.get("queue_item_id")
-            if texts:
+            decoded_audios = _decode_attachments(audios)
+            decoded_images = _decode_attachments(images)
+            effective_texts = list(texts)
+            if texts or decoded_audios or decoded_images:
                 catalogue = await self._graph_store.load_catalogue()
                 route = await self._llm.route_message(
                     messages=texts,
+                    audio_attachments=decoded_audios,
+                    image_attachments=decoded_images,
                     assortment_policy=assortment_policy,
                     catalogue_overview=_build_catalogue_overview(catalogue),
                     has_pending_order_question=False,
                     pending_question_summary=pending.get("summary"),
                 )
+                if not effective_texts and route.transcript:
+                    effective_texts = [route.transcript]
                 if route.lane == RouterLane.GUARDRAIL_OUT_OF_SCOPE_OR_INJECTION:
                     return await self._run_ephemeral_lane(
                         prefix="grd",
                         shop_id=shop_id,
                         batch=batch,
-                        texts=texts,
+                        texts=effective_texts,
                         message_ids=message_ids,
-                        audios=audios,
-                        images=images,
+                        audios=[],
+                        images=[],
                         received_iso=received_iso,
                         pre_routed=route.model_dump(mode="json"),
                     )
@@ -234,20 +241,24 @@ class OrderDeskRunner:
                         prefix="info",
                         shop_id=shop_id,
                         batch=batch,
-                        texts=texts,
+                        texts=effective_texts,
                         message_ids=message_ids,
-                        audios=audios,
-                        images=images,
+                        audios=[],
+                        images=[],
                         received_iso=received_iso,
                         pre_routed=route.model_dump(mode="json"),
                     )
 
             intent_result = await self._llm.classify_intent(
-                messages=texts,
+                messages=effective_texts,
+                audio_attachments=decoded_audios,
+                image_attachments=decoded_images,
                 current_draft=None,
                 pending_question=pending.get("summary"),
                 assortment_policy=assortment_policy,
             )
+            if not effective_texts and intent_result.transcript:
+                effective_texts = [intent_result.transcript]
 
             # Case 1a: Read-only query — answer on an ephemeral thread, keeping staff_review paused.
             if intent_result.intent in _READ_ONLY_INTENTS:
@@ -255,7 +266,7 @@ class OrderDeskRunner:
                     prefix="qry",
                     shop_id=shop_id,
                     batch=batch,
-                    texts=texts,
+                    texts=effective_texts,
                     message_ids=message_ids,
                     audios=audios,
                     images=images,
@@ -275,7 +286,7 @@ class OrderDeskRunner:
                         thread_id=fresh_thread,
                         phone=batch.phone,
                         chat_id=batch.chat_id,
-                        texts=texts,
+                        texts=effective_texts,
                         message_ids=message_ids,
                         audios=audios,
                         images=images,
@@ -323,7 +334,9 @@ class OrderDeskRunner:
                     shop_id=shop_id,
                     phone=batch.phone,
                     message_id=str(item.row["message_id"]),
-                    text=item.row.get("text"),
+                    text=item.row.get("text") or (
+                        effective_texts[0] if effective_texts and not texts else None
+                    ),
                     has_media=bool(item.media_base64 or item.row.get("has_media")),
                     received_at_iso=item_received_iso,
                 )
@@ -341,14 +354,18 @@ class OrderDeskRunner:
             return {"action": "appended_to_staff_case", "queue_item_id": queue_item_id}
 
         # Case 2: Pending shop interrupt (clarify / shop_confirm / confirm_cancel).
-        # Run 3-lane router on text-bearing messages first so greetings, store-info enquiries,
-        # out-of-scope product requests (e.g. beer), and prompt injections NEVER pollute or
-        # escalate the active order draft.
+        # Run 3-lane router natively on text, voice notes & images first so greetings,
+        # store-info enquiries, brand/option questions, out-of-scope items (e.g. beer),
+        # and prompt injections NEVER pollute or escalate the active order draft.
         if pending is not None:
-            if texts:
+            decoded_audios = _decode_attachments(audios)
+            decoded_images = _decode_attachments(images)
+            if texts or decoded_audios or decoded_images:
                 catalogue = await self._graph_store.load_catalogue()
                 route = await self._llm.route_message(
                     messages=texts,
+                    audio_attachments=decoded_audios,
+                    image_attachments=decoded_images,
                     assortment_policy=assortment_policy,
                     catalogue_overview=_build_catalogue_overview(catalogue),
                     has_pending_order_question=True,
@@ -356,15 +373,16 @@ class OrderDeskRunner:
                         pending.get("question") or pending.get("summary") or ""
                     ),
                 )
+                eph_texts = list(texts) or ([route.transcript] if route.transcript else [])
                 if route.lane == RouterLane.GUARDRAIL_OUT_OF_SCOPE_OR_INJECTION:
                     return await self._run_ephemeral_lane(
                         prefix="grd",
                         shop_id=shop_id,
                         batch=batch,
-                        texts=texts,
+                        texts=eph_texts,
                         message_ids=message_ids,
-                        audios=audios,
-                        images=images,
+                        audios=[],
+                        images=[],
                         received_iso=received_iso,
                         pre_routed=route.model_dump(mode="json"),
                     )
@@ -373,10 +391,10 @@ class OrderDeskRunner:
                         prefix="info",
                         shop_id=shop_id,
                         batch=batch,
-                        texts=texts,
+                        texts=eph_texts,
                         message_ids=message_ids,
-                        audios=audios,
-                        images=images,
+                        audios=[],
+                        images=[],
                         received_iso=received_iso,
                         pre_routed=route.model_dump(mode="json"),
                     )

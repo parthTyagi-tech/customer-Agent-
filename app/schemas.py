@@ -130,6 +130,7 @@ class IntentResult(StrictModel):
     intent: Intent
     language: str = Field(min_length=1)
     reason: str = Field(min_length=1)
+    transcript: str | None = Field(default=None, min_length=1)
 
 
 class RouterLane(str, Enum):
@@ -150,6 +151,7 @@ class RouterDecision(StrictModel):
     guardrail_reason: GuardrailReason = GuardrailReason.NONE
     language: str = Field(min_length=1)
     requested_item: str | None = Field(default=None, min_length=1)
+    transcript: str | None = Field(default=None, min_length=1)
     reason: str = Field(min_length=1)
 
     @model_validator(mode="after")
