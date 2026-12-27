@@ -1,3 +1,4 @@
+import base64
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -13,7 +14,7 @@ from psycopg_pool import AsyncConnectionPool
 from app.api.webhook import WebhookRepository, router as webhook_router
 from app.config import Settings, get_settings
 from app.db.pool import create_app_pool, create_checkpoint_pool
-from app.db.repository import get_shop_by_phone, record_inbound_message
+from app.db.repository import get_shop_by_phone, record_inbound_message, save_case_media
 from app.graph.builder import GraphDeps, build_order_desk_graph
 from app.graph.runner import OrderDeskRunner
 from app.graph.store import PostgresGraphDataStore
@@ -47,7 +48,7 @@ class PostgresWebhookRepository:
     ) -> tuple[dict[str, Any], bool]:
         async with self._pool.connection() as conn:
             async with conn.transaction():
-                return await record_inbound_message(
+                row, inserted = await record_inbound_message(
                     conn,
                     message_id=message.message_id,
                     phone=message.phone,
@@ -59,6 +60,14 @@ class PostgresWebhookRepository:
                     media_content_type=message.media_content_type,
                     has_media=message.media_base64 is not None,
                 )
+                if inserted and message.media_base64 and message.media_content_type:
+                    await save_case_media(
+                        conn,
+                        message_id=message.message_id,
+                        media_content_type=message.media_content_type,
+                        media_bytes=base64.b64decode(message.media_base64),
+                    )
+                return row, inserted
 
 
 def create_app(

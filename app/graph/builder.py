@@ -399,7 +399,11 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
                 goal="menu_intro_line",
                 facts={
                     "brand_count": len(brands),
-                    "sku_count": sum(1 for item in catalogue if item.get("is_active", True)),
+                    "sku_count": sum(
+                        1
+                        for item in catalogue
+                        if item.get("is_active", True) and int(item.get("stock", 0)) > 0
+                    ),
                 },
             )
             menu_body = _format_full_menu_text(catalogue)

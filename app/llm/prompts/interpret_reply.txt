@@ -12,4 +12,4 @@ Given the pending question, optional allowed choice SKU IDs, optional current dr
 - new_request: introducing a different order, a photo of an order list, or a new spoken/typed order request instead of answering the pending question
 - unclear: ambiguous, contradictory, or unintelligible reply
 
-If audio or image is attached, read/listen to it directly, include a faithful `transcript`, and detect `language` from the actual audio/image/text (do not leave it in a previous language when the message is in English). Only return a `selected_sku_id` that exists in `allowed_sku_ids` when provided.
+If audio or image is attached, read/listen to it directly in **any language, script, or code-mixed style**, include a faithful `transcript`, and always detect `language` from the latest audio/image/text (never keep a previous language if the shop wrote or spoke in a different language). Only return a `selected_sku_id` that exists in `allowed_sku_ids` when provided.
