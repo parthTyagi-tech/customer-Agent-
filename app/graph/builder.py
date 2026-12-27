@@ -13,7 +13,7 @@ from langgraph.types import interrupt
 from app.config import Settings
 from app.db.repository import InsufficientStockError
 from app.graph.state import OrderDeskState
-from app.graph.store import GraphDataStore, load_policies
+from app.graph.store import GraphDataStore, load_guest_shop_defaults, load_policies
 from app.graph.validator import validate_order_draft
 from app.llm.models import MediaAttachment
 from app.llm.service import OrderDeskLLM
@@ -22,7 +22,6 @@ from app.schemas import (
     ClarifyInterruptPayload,
     Intent,
     OrderDraft,
-    RegisterInterruptPayload,
     ReplyKind,
     ShopConfirmInterruptPayload,
     StaffDecision,
@@ -199,19 +198,12 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         catalogue = await deps.store.load_catalogue()
 
         if shop_row is None:
-            return {
-                "shop": None,
-                "shop_id": None,
-                "is_registered_shop": False,
-                "catalogue": _serialize_db_rows(catalogue),
-                "shop_aliases": [],
-                "recent_orders": [],
-                "usual_qty_by_sku": {},
-                "today_iso": now_local.date().isoformat(),
-                "language": state.get("language") or "en",
-                "clarify_rounds": state.get("clarify_rounds", 0),
-                "draft_version": state.get("draft_version", 0),
-            }
+            defaults = load_guest_shop_defaults(deps.data_dir)
+            shop_row = await deps.store.ensure_shop_for_phone(
+                phone,
+                chat_id=state["chat_id"],
+                defaults=defaults,
+            )
 
         shop_id = str(shop_row["shop_id"])
         aliases = await deps.store.load_aliases_for_shop(shop_id)
@@ -229,71 +221,6 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             "language": state.get("language") or "en",
             "clarify_rounds": state.get("clarify_rounds", 0),
             "draft_version": state.get("draft_version", 0),
-        }
-
-    # --- Unknown phone registration flow ---
-    async def prepare_register(state: OrderDeskState) -> dict[str, Any]:
-        already_pending = await deps.store.has_open_registration(state["phone"])
-        if already_pending:
-            reply = await deps.llm.compose_reply(
-                language=state.get("language") or "en",
-                goal="registration_already_pending_staff_review",
-                facts={"phone": state["phone"]},
-            )
-            await deps.whatsapp.send_text(state["chat_id"], reply.text)
-            return {
-                "pending_question": None,
-                "registration_already_pending": True,
-                "outcome": "staff_queue",
-            }
-        reply = await deps.llm.compose_reply(
-            language=state.get("language") or "en",
-            goal="ask_new_shop_name_to_register",
-            facts={"phone": state["phone"], "required_info": "shop_name"},
-        )
-        await deps.whatsapp.send_text(state["chat_id"], reply.text)
-        return {
-            "pending_question": reply.text,
-            "registration_already_pending": False,
-            "outcome": "awaiting_user",
-        }
-
-    def await_register_reply(state: OrderDeskState) -> dict[str, Any]:
-        # Rule 6: strictly ZERO side effects before interrupt().
-        payload = RegisterInterruptPayload(
-            question=state.get("pending_question") or "Please share your shop name.",
-        ).model_dump(mode="json")
-        resume_payload = interrupt(payload)
-        return {"resume_event": resume_payload}
-
-    async def submit_registration(state: OrderDeskState) -> dict[str, Any]:
-        texts, _ = _extract_resume_inputs(state.get("resume_event"))
-        submitted_name = " ".join(texts).strip() or "unspecified"
-        msg_ids = state.get("message_ids") or []
-        await deps.store.enqueue_staff(
-            phone=state["phone"],
-            chat_id=state["chat_id"],
-            shop_id=None,
-            message_id=msg_ids[0] if msg_ids else None,
-            order_id=None,
-            reason_code="shop_registration",
-            summary=f"New shop registration request: {submitted_name}",
-            details={
-                "phone": state["phone"],
-                "submitted_shop_name": submitted_name,
-                "messages": list(state.get("messages") or []) + texts,
-            },
-        )
-        composed = await deps.llm.compose_reply(
-            language=state.get("language") or "en",
-            goal="registration_received_staff_will_activate",
-            facts={"shop_name": submitted_name, "phone": state["phone"]},
-        )
-        return {
-            "reply_text": composed.text,
-            "outcome": "staff_queue",
-            "pending_question": None,
-            "resume_event": None,
         }
 
     # --- Intent classification ---
@@ -851,12 +778,6 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         return {}
 
     # --- Deterministic typed routing functions (Rule 3) ---
-    def route_after_load(state: OrderDeskState) -> str:
-        return "classify_intent" if state.get("is_registered_shop") else "prepare_register"
-
-    def route_after_prepare_register(state: OrderDeskState) -> str:
-        return END if state.get("registration_already_pending") else "await_register_reply"
-
     def route_after_intent(state: OrderDeskState) -> str:
         intent = state.get("intent")
         if intent in {Intent.NEW_ORDER.value, Intent.MODIFY_ORDER.value}:
@@ -928,9 +849,6 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
     # --- Assemble StateGraph ---
     builder = StateGraph(OrderDeskState)
     builder.add_node("load_context", load_context)
-    builder.add_node("prepare_register", prepare_register)
-    builder.add_node("await_register_reply", await_register_reply)
-    builder.add_node("submit_registration", submit_registration)
     builder.add_node("classify_intent", classify_intent_node)
     builder.add_node("parse_order", parse_order_node)
     builder.add_node("merge_into_draft", merge_into_draft)
@@ -956,18 +874,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
     builder.add_node("send_reply", send_reply)
 
     builder.add_edge(START, "load_context")
-    builder.add_conditional_edges(
-        "load_context",
-        route_after_load,
-        {"classify_intent": "classify_intent", "prepare_register": "prepare_register"},
-    )
-    builder.add_conditional_edges(
-        "prepare_register",
-        route_after_prepare_register,
-        {END: END, "await_register_reply": "await_register_reply"},
-    )
-    builder.add_edge("await_register_reply", "submit_registration")
-    builder.add_edge("submit_registration", "send_reply")
+    builder.add_edge("load_context", "classify_intent")
 
     builder.add_conditional_edges(
         "classify_intent",

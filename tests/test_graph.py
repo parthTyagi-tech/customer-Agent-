@@ -163,13 +163,29 @@ class InMemoryGraphStore:
     async def load_shop_by_phone(self, phone: str) -> dict[str, Any] | None:
         return self.shops.get(phone)
 
-    async def has_open_registration(self, phone: str) -> bool:
-        return any(
-            item.get("phone") == phone
-            and item.get("reason_code") == "shop_registration"
-            and item.get("status", "open") in {"open", "in_review"}
-            for item in self.staff_queue
-        )
+    async def ensure_shop_for_phone(
+        self,
+        phone: str,
+        *,
+        chat_id: str | None,
+        defaults: dict[str, Any],
+    ) -> dict[str, Any]:
+        if phone in self.shops:
+            return self.shops[phone]
+        shop = {
+            "shop_id": f"SHP-{uuid.uuid4().hex[:8].upper()}",
+            "shop_name": str(defaults["shop_name_template"]).format(phone=phone),
+            "phone": phone,
+            "chat_id": chat_id,
+            "currency": str(defaults["currency"]),
+            "credit_limit": Decimal(str(defaults["credit_limit"])),
+            "max_order_total": Decimal(str(defaults["max_order_total"])),
+            "balance_due": Decimal("0.00"),
+            "is_active": True,
+            "can_order": True,
+        }
+        self.shops[phone] = shop
+        return shop
 
     async def get_or_open_thread_id(self, shop_id: str) -> str:
         if shop_id not in self.threads:
@@ -503,10 +519,12 @@ async def test_graph_happy_path_confirm_idempotent_and_side_effect_free_interrup
     assert store.products["COLA-300"]["stock"] == 18
 
 
-async def test_graph_unknown_phone_register_shop_queues_staff() -> None:
+async def test_graph_unknown_phone_auto_creates_shop_and_answers_immediately() -> None:
     store = InMemoryGraphStore(shops={})
     wa = FakeWhatsApp()
-    llm = FakeLLM()
+    llm = FakeLLM(
+        intent=IntentResult(intent=Intent.STOCK_OR_PRICE_QUERY, language="en", reason="stock query"),
+    )
     deps = GraphDeps(
         store=store,
         llm=llm,
@@ -515,14 +533,15 @@ async def test_graph_unknown_phone_register_shop_queues_staff() -> None:
         now_fn=lambda: datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc),
     )
     graph = build_order_desk_graph(deps, checkpointer=MemorySaver())
-    config = {"configurable": {"thread_id": "thr-reg-1"}}
+    config = {"configurable": {"thread_id": "thr-guest-1"}}
 
-    paused = await graph.ainvoke(_base_state(phone="+919999999999"), config)
-    assert paused["__interrupt__"][0].value["kind"] == "register_shop"
-
-    final = await graph.ainvoke(Command(resume={"text": "New Corner Mart"}), config)
-    assert final["outcome"] == "staff_queue"
-    assert store.staff_queue[0]["reason_code"] == "shop_registration"
+    result = await graph.ainvoke(_base_state(phone="+919999999999", messages=["Do you have cola?"]), config)
+    assert "__interrupt__" not in result
+    assert result["outcome"] == "answered_question"
+    assert "+919999999999" in store.shops
+    assert store.shops["+919999999999"]["is_active"] is True
+    assert store.staff_queue == []
+    assert len(wa.sent) == 1
 
 
 async def test_graph_clarify_loop_resolves_ambiguous_sku_then_confirms() -> None:
@@ -702,10 +721,16 @@ async def test_async_postgres_saver_persists_and_resumes_across_recompile() -> N
         await pool.close()
 
 
-async def test_registration_deduplicates_name_and_skips_reask_when_open() -> None:
+async def test_unknown_phone_places_full_order_without_registration() -> None:
     store = InMemoryGraphStore(shops={})
     wa = FakeWhatsApp()
-    llm = FakeLLM()
+    llm = FakeLLM(
+        intent=IntentResult(intent=Intent.NEW_ORDER, language="en", reason="new order"),
+        parsed_orders=[
+            ParsedOrder(lines=[ParsedLine(raw_phrase="2 cola", sku_id="COLA-300", quantity=2, unit="case")])
+        ],
+        replies=[ReplyInterpretation(kind=ReplyKind.YES, language="en", reason="confirmed")],
+    )
     deps = GraphDeps(
         store=store,
         llm=llm,
@@ -714,49 +739,16 @@ async def test_registration_deduplicates_name_and_skips_reask_when_open() -> Non
         now_fn=lambda: datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc),
     )
     graph = build_order_desk_graph(deps, checkpointer=MemorySaver())
-    phone = "+919999999999"
-    chat_id = "919999999999@s.whatsapp.net"
-    config = {"configurable": {"thread_id": f"reg-{phone}"}}
+    config = {"configurable": {"thread_id": "thr-guest-order-1"}}
 
     paused = await graph.ainvoke(
-        {
-            "thread_id": f"reg-{phone}",
-            "phone": phone,
-            "chat_id": chat_id,
-            "messages": ["Hello do you have cola"],
-            "message_ids": ["MR-1"],
-            "audio_attachments": [],
-            "image_attachments": [],
-            "received_at_iso": "2026-12-27T07:56:00+00:00",
-        },
+        _base_state(thread_id="thr-guest-order-1", phone="+918888888888", messages=["2 cases cola 300ml"]),
         config,
     )
-    assert "__interrupt__" in paused
-    assert llm.compose_goals[-1] == "ask_new_shop_name_to_register"
+    assert paused["__interrupt__"][0].value["kind"] == "shop_confirm"
+    assert "+918888888888" in store.shops
 
-    # Resume with BOTH text and messages set (same shape as OrderDeskRunner).
-    resumed = await graph.ainvoke(
-        Command(resume={"text": "Arvendra Cola", "messages": ["Arvendra Cola"]}),
-        config,
-    )
-    assert resumed["outcome"] == "staff_queue"
-    assert len(store.staff_queue) == 1
-    assert store.staff_queue[0]["details"]["submitted_shop_name"] == "Arvendra Cola"
-
-    # Subsequent message while registration is still open must NOT re-ask for shop name.
-    second = await graph.ainvoke(
-        {
-            "thread_id": f"reg-{phone}",
-            "phone": phone,
-            "chat_id": chat_id,
-            "messages": ["Do you have cola?"],
-            "message_ids": ["MR-2"],
-            "audio_attachments": [],
-            "image_attachments": [],
-            "received_at_iso": "2026-12-27T07:57:00+00:00",
-        },
-        {"configurable": {"thread_id": f"reg-{phone}"}},
-    )
-    assert "__interrupt__" not in second
-    assert second["outcome"] == "staff_queue"
-    assert llm.compose_goals[-1] == "registration_already_pending_staff_review"
+    resumed = await graph.ainvoke(Command(resume={"text": "yes", "messages": ["yes"]}), config)
+    assert resumed["outcome"] == "confirmed_order"
+    assert resumed["confirmed_order_id"] is not None
+    assert store.products["COLA-300"]["stock"] == 18

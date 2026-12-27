@@ -1145,6 +1145,38 @@ async def find_open_registration_for_phone(
     return await cur.fetchone()
 
 
+async def ensure_shop_for_phone(
+    conn: psycopg.AsyncConnection,
+    *,
+    shop_id: str,
+    phone: str,
+    chat_id: str | None,
+    shop_name: str,
+    currency: str,
+    credit_limit: Decimal,
+    max_order_total: Decimal,
+) -> dict[str, Any]:
+    """Return existing shop for phone or atomically create a ready-to-order shop."""
+    cur = await conn.execute(
+        """
+        INSERT INTO shops (
+            shop_id, shop_name, phone, chat_id,
+            currency, credit_limit, max_order_total, balance_due,
+            is_active, can_order
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, 0, TRUE, TRUE)
+        ON CONFLICT (phone) DO UPDATE SET
+            chat_id = COALESCE(shops.chat_id, EXCLUDED.chat_id),
+            updated_at = shops.updated_at
+        RETURNING *
+        """,
+        (shop_id, shop_name, phone, chat_id, currency, credit_limit, max_order_total),
+    )
+    row = await cur.fetchone()
+    assert row is not None
+    return row
+
+
 async def create_or_activate_shop(
     conn: psycopg.AsyncConnection,
     *,

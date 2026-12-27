@@ -3,6 +3,7 @@ from decimal import Decimal
 import json
 from pathlib import Path
 from typing import Any, Protocol
+import uuid
 
 from psycopg_pool import AsyncConnectionPool
 
@@ -10,9 +11,9 @@ from app.db.repository import (
     append_staff_case_message,
     cancel_order_with_event,
     enqueue_staff_item,
+    ensure_shop_for_phone as db_ensure_shop_for_phone,
     find_latest_cancellable_order,
     find_latest_dispatched_order,
-    find_open_registration_for_phone,
     find_open_staff_item_for_shop,
     get_shop_by_phone,
     get_usual_qty_by_sku,
@@ -30,7 +31,13 @@ from app.graph.threads import get_or_open_thread
 class GraphDataStore(Protocol):
     async def load_shop_by_phone(self, phone: str) -> dict[str, Any] | None: ...
 
-    async def has_open_registration(self, phone: str) -> bool: ...
+    async def ensure_shop_for_phone(
+        self,
+        phone: str,
+        *,
+        chat_id: str | None,
+        defaults: dict[str, Any],
+    ) -> dict[str, Any]: ...
 
     async def get_or_open_thread_id(self, shop_id: str) -> str: ...
 
@@ -133,10 +140,26 @@ class PostgresGraphDataStore:
         async with self._pool.connection() as conn:
             return await get_shop_by_phone(conn, phone)
 
-    async def has_open_registration(self, phone: str) -> bool:
+    async def ensure_shop_for_phone(
+        self,
+        phone: str,
+        *,
+        chat_id: str | None,
+        defaults: dict[str, Any],
+    ) -> dict[str, Any]:
+        template = str(defaults["shop_name_template"])
         async with self._pool.connection() as conn:
-            row = await find_open_registration_for_phone(conn, phone)
-        return row is not None
+            async with conn.transaction():
+                return await db_ensure_shop_for_phone(
+                    conn,
+                    shop_id=f"SHP-{uuid.uuid4().hex[:8].upper()}",
+                    phone=phone,
+                    chat_id=chat_id,
+                    shop_name=template.format(phone=phone),
+                    currency=str(defaults["currency"]),
+                    credit_limit=Decimal(str(defaults["credit_limit"])),
+                    max_order_total=Decimal(str(defaults["max_order_total"])),
+                )
 
     async def get_or_open_thread_id(self, shop_id: str) -> str:
         async with self._pool.connection() as conn:
@@ -328,4 +351,11 @@ def load_policies(data_dir: Path) -> list[dict[str, Any]]:
     path = data_dir / "policies.json"
     if not path.is_file():
         return []
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_guest_shop_defaults(data_dir: Path) -> dict[str, Any]:
+    path = data_dir / "guest_shop_defaults.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing guest shop defaults file: {path}")
     return json.loads(path.read_text(encoding="utf-8"))

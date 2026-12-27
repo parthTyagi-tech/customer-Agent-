@@ -1,8 +1,9 @@
+from pathlib import Path
 from typing import Any
 
 from langgraph.types import Command
 
-from app.graph.store import GraphDataStore
+from app.graph.store import GraphDataStore, load_guest_shop_defaults
 from app.llm.service import OrderDeskLLM
 from app.whatsapp.burst import BurstBatch, BurstStore
 from app.whatsapp.client import WhatsAppClient
@@ -51,19 +52,27 @@ class OrderDeskRunner:
         burst_store: BurstStore,
         llm: OrderDeskLLM,
         whatsapp: WhatsAppClient,
+        data_dir: Path = Path("data"),
     ) -> None:
         self._graph = graph
         self._graph_store = graph_store
         self._burst_store = burst_store
         self._llm = llm
         self._whatsapp = whatsapp
+        self._data_dir = data_dir
 
     async def handle_batch(self, batch: BurstBatch) -> dict[str, Any]:
         texts, audios, images, message_ids = _split_burst_inputs(batch)
-        if batch.shop_id:
-            thread_id = await self._graph_store.get_or_open_thread_id(batch.shop_id)
-        else:
-            thread_id = f"reg-{batch.phone}"
+        shop_id = batch.shop_id
+        if not shop_id:
+            defaults = load_guest_shop_defaults(self._data_dir)
+            shop_row = await self._graph_store.ensure_shop_for_phone(
+                batch.phone,
+                chat_id=batch.chat_id,
+                defaults=defaults,
+            )
+            shop_id = str(shop_row["shop_id"])
+        thread_id = await self._graph_store.get_or_open_thread_id(shop_id)
 
         config = {"configurable": {"thread_id": thread_id}}
         snapshot = await self._graph.aget_state(config)
@@ -81,7 +90,7 @@ class OrderDeskRunner:
                 )
                 await self._graph_store.append_staff_followup(
                     queue_item_id=int(queue_item_id) if queue_item_id is not None else None,
-                    shop_id=batch.shop_id,
+                    shop_id=shop_id,
                     phone=batch.phone,
                     message_id=str(item.row["message_id"]),
                     text=item.row.get("text"),

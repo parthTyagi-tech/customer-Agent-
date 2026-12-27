@@ -1,0 +1,6 @@
+{
+  "shop_name_template": "Shop {phone}",
+  "currency": "INR",
+  "credit_limit": "50000.00",
+  "max_order_total": "20000.00"
+}
