@@ -769,3 +769,55 @@ async def test_unknown_phone_places_full_order_without_registration() -> None:
     assert resumed["outcome"] == "confirmed_order"
     assert resumed["confirmed_order_id"] is not None
     assert store.products["COLA-300"]["stock"] == 18
+
+
+async def test_not_carried_item_does_not_pollute_draft_or_loop_clarify() -> None:
+    store = InMemoryGraphStore()
+    wa = FakeWhatsApp()
+    llm = FakeLLM(
+        intent=IntentResult(intent=Intent.NEW_ORDER, language="en", reason="order"),
+        parsed_orders=[
+            ParsedOrder(lines=[ParsedLine(raw_phrase="2 cases of beer", sku_id=None, quantity=2, unit="case", issue=LineIssueCode.NOT_CARRIED)]),
+        ],
+    )
+    graph = build_order_desk_graph(
+        GraphDeps(store=store, llm=llm, whatsapp=wa, settings=_settings(), now_fn=lambda: datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc)),
+        checkpointer=MemorySaver(),
+    )
+    res = await graph.ainvoke(_base_state(thread_id="thr-beer-1", messages=["send me 2 cases of beer"]), {"configurable": {"thread_id": "thr-beer-1"}})
+    assert "__interrupt__" not in res
+    assert res["outcome"] == "answered_question"
+    assert llm.compose_goals[-1] == "politely_explain_non_alcoholic_cold_drinks_only"
+    assert llm.compose_facts[-1]["not_carried_items"] == ["2 cases of beer"]
+    assert store.staff_queue == []
+
+    # Mixed scenario: valid 9-case cola draft followed by "send me 2 cases of beer" preserves cola draft.
+    llm2 = FakeLLM(
+        intent=IntentResult(intent=Intent.NEW_ORDER, language="en", reason="order"),
+        parsed_orders=[
+            ParsedOrder(lines=[ParsedLine(raw_phrase="9 cases SolSpark Classic Cola 300ml", sku_id="COLA-300", quantity=9, unit="case")]),
+            ParsedOrder(lines=[ParsedLine(raw_phrase="2 cases of beer", sku_id=None, quantity=2, unit="case", issue=LineIssueCode.NOT_CARRIED)]),
+        ],
+        replies=[
+            ReplyInterpretation(kind=ReplyKind.NEW_REQUEST, correction_text="send me 2 cases of beer", language="en", reason="asked for beer"),
+            ReplyInterpretation(kind=ReplyKind.YES, language="en", reason="confirm cola"),
+        ],
+    )
+    store2 = InMemoryGraphStore()
+    graph2 = build_order_desk_graph(
+        GraphDeps(store=store2, llm=llm2, whatsapp=FakeWhatsApp(), settings=_settings(), now_fn=lambda: datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc)),
+        checkpointer=MemorySaver(),
+    )
+    cfg2 = {"configurable": {"thread_id": "thr-beer-2"}}
+    p1 = await graph2.ainvoke(_base_state(thread_id="thr-beer-2", messages=["9 cases SolSpark cola"]), cfg2)
+    assert p1["__interrupt__"][0].value["draft_version"] == 1
+
+    p2 = await graph2.ainvoke(Command(resume={"text": "send me 2 cases of beer", "messages": ["send me 2 cases of beer"]}), cfg2)
+    assert p2["__interrupt__"][0].value["kind"] == "shop_confirm"
+    assert p2["__interrupt__"][0].value["draft_version"] == 1
+    assert [line["sku_id"] for line in p2["priced_draft"]["lines"]] == ["COLA-300"]
+    assert llm2.compose_facts[-1]["not_carried_items"] == ["2 cases of beer"]
+
+    done = await graph2.ainvoke(Command(resume={"text": "yes", "messages": ["yes"]}), cfg2)
+    assert done["outcome"] == "confirmed_order"
+    assert store2.products["COLA-300"]["stock"] == 11

@@ -181,6 +181,17 @@ def validate_order_draft(
             risky_staff_review = True
             continue
 
+        if line_issue == LineIssueCode.NOT_CARRIED.value:
+            issues.append(
+                ValidationIssue(
+                    code=ValidationIssueCode.NOT_CARRIED,
+                    severity=ValidationIssueSeverity.BLOCKING,
+                    message=f"We do not carry '{raw_phrase}' — we supply non-alcoholic cold drinks and beverages only.",
+                    line_index=idx,
+                )
+            )
+            continue
+
         if sku_id is None:
             if len(candidates) > 1 or line_issue == LineIssueCode.AMBIGUOUS_SKU.value:
                 issues.append(

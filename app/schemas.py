@@ -134,6 +134,7 @@ class IntentResult(StrictModel):
 
 class LineIssueCode(str, Enum):
     UNKNOWN_SKU = "unknown_sku"
+    NOT_CARRIED = "not_carried"
     AMBIGUOUS_SKU = "ambiguous_sku"
     MISSING_QUANTITY = "missing_quantity"
     INVALID_QUANTITY = "invalid_quantity"
@@ -191,6 +192,7 @@ class ValidationIssueSeverity(str, Enum):
 
 class ValidationIssueCode(str, Enum):
     UNKNOWN_SKU = "unknown_sku"
+    NOT_CARRIED = "not_carried"
     INACTIVE_SKU = "inactive_sku"
     AMBIGUOUS_SKU = "ambiguous_sku"
     MISSING_QUANTITY = "missing_quantity"

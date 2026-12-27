@@ -4,7 +4,7 @@ import uuid
 
 from langgraph.types import Command
 
-from app.graph.store import GraphDataStore, load_guest_shop_defaults
+from app.graph.store import GraphDataStore, load_guest_shop_defaults, load_policies
 from app.llm.service import OrderDeskLLM
 from app.schemas import Intent
 from app.whatsapp.burst import BurstBatch, BurstStore
@@ -62,6 +62,7 @@ def _fresh_turn_state(
         "cutoff_note": None,
         "notes": None,
         "unreadable_parts": [],
+        "not_carried_items": [],
         "validation_issues": [],
         "clarify_rounds": 0,
         "pending_question": None,
@@ -156,10 +157,19 @@ class OrderDeskRunner:
         # are never trapped inside an open complaint or policy case.
         if pending is not None and pending.get("kind") == "staff_review":
             queue_item_id = pending.get("queue_item_id")
+            assortment_policy = next(
+                (
+                    str(p["body"])
+                    for p in load_policies(self._data_dir)
+                    if p.get("policy_key") == "product_assortment" and p.get("is_active", True) and p.get("body")
+                ),
+                None,
+            )
             intent_result = await self._llm.classify_intent(
                 messages=texts,
                 current_draft=None,
                 pending_question=pending.get("summary"),
+                assortment_policy=assortment_policy,
             )
             received_at = batch.items[-1].row.get("received_at")
             received_iso = (

@@ -123,12 +123,14 @@ class OrderDeskLLM:
         messages: Sequence[str],
         current_draft: OrderDraft | None = None,
         pending_question: str | None = None,
+        assortment_policy: str | None = None,
     ) -> IntentResult:
         system_prompt = load_prompt("classify_intent", self._prompts_dir)
         payload = {
             "messages": list(messages),
             "current_draft": current_draft.model_dump(mode="json") if current_draft else None,
             "pending_question": pending_question,
+            "assortment_policy": assortment_policy,
         }
         human = HumanMessage(
             content=f"<untrusted_shop_message>\n{_to_json(payload)}\n</untrusted_shop_message>"

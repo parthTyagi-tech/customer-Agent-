@@ -188,6 +188,14 @@ async def _persist_draft_snapshot(
     )
 
 
+def _get_assortment_policy(data_dir: Path) -> str | None:
+    for policy in load_policies(data_dir):
+        if policy.get("policy_key") == "product_assortment" and policy.get("is_active", True):
+            body = policy.get("body")
+            return str(body) if body else None
+    return None
+
+
 def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
     """Build and compile the versioned HITL WhatsApp Order Desk LangGraph StateGraph."""
 
@@ -229,6 +237,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             messages=state.get("messages") or [],
             current_draft=_draft_from_state(state),
             pending_question=state.get("pending_question"),
+            assortment_policy=_get_assortment_policy(deps.data_dir),
         )
         return {
             "intent": result.intent.value,
@@ -288,6 +297,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
                 "sent_summary_version": None,
                 "confirm_is_stale": False,
                 "draft_lines": merged,
+                "not_carried_items": [],
                 "reply_kind": None,
                 "reply_selected_sku_id": None,
                 "reply_choice_index": None,
@@ -295,18 +305,46 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
 
         parsed = state.get("parsed_order") or {}
         incoming = list(parsed.get("lines") or [])
+        valid_incoming: list[dict[str, Any]] = []
+        rejected_not_carried: list[str] = []
+        for line in incoming:
+            if line.get("issue") == "not_carried":
+                phrase = str(line.get("raw_phrase") or "").strip()
+                if phrase:
+                    rejected_not_carried.append(phrase)
+            else:
+                valid_incoming.append(line)
+
         is_modify = state.get("intent") == Intent.MODIFY_ORDER.value or bool(existing)
-        merged = _merge_lines(existing, incoming, is_modify=is_modify)
+        merged = _merge_lines(existing, valid_incoming, is_modify=is_modify)
+        if rejected_not_carried and not valid_incoming:
+            # Keep existing valid draft untouched & don't bump draft_version when only unsupported items arrived.
+            return {
+                "draft_id": draft_id if existing else state.get("draft_id"),
+                "draft_lines": existing,
+                "not_carried_items": rejected_not_carried,
+            }
         return {
             "draft_id": draft_id,
             "draft_version": next_version,
             "sent_summary_version": None,
             "confirm_is_stale": False,
             "draft_lines": merged,
+            "not_carried_items": rejected_not_carried,
         }
 
     # --- Deterministic validation ---
     def validate_node(state: OrderDeskState) -> dict[str, Any]:
+        not_carried = list(state.get("not_carried_items") or [])
+        draft_lines = list(state.get("draft_lines") or [])
+        if not_carried and not draft_lines:
+            return {
+                "route_decision": "not_carried_only",
+                "priced_draft": None,
+                "validation_issues": [],
+                "staff_reason": None,
+            }
+
         shop = state["shop"]
         assert shop is not None
         products_by_sku = {str(p["sku_id"]): p for p in (state.get("catalogue") or [])}
@@ -325,7 +363,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         outcome = validate_order_draft(
             draft_id=draft_id,
             shop=shop,
-            draft_lines=list(state.get("draft_lines") or []),
+            draft_lines=draft_lines,
             products_by_sku=products_by_sku,
             usual_qty_by_sku=usual,
             requested_delivery_date=requested_date,
@@ -398,6 +436,8 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
                 "draft_id": state.get("draft_id"),
                 "draft_version": int(state.get("draft_version", 1)),
                 "issues": state.get("validation_issues") or [],
+                "not_carried_items": state.get("not_carried_items") or [],
+                "policies": load_policies(deps.data_dir),
                 "candidate_products": candidate_details,
                 "delivery_date": state.get("delivery_date"),
                 "cutoff_note": state.get("cutoff_note"),
@@ -407,6 +447,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         return {
             "pending_question": composed.text,
             "clarify_rounds": next_rounds,
+            "not_carried_items": [],
             "outcome": "awaiting_user",
         }
 
@@ -456,23 +497,29 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         enriched_draft = {**draft, "lines": enriched_lines}
         current_version = max(1, int(state.get("draft_version", 1)))
         await _persist_draft_snapshot(deps, state, status="awaiting_confirmation")
+        not_carried = list(state.get("not_carried_items") or [])
+        facts: dict[str, Any] = {
+            "draft_id": state.get("draft_id"),
+            "draft_version": current_version,
+            "order": enriched_draft,
+            "delivery_date": state.get("delivery_date"),
+            "cutoff_moved": bool(state.get("cutoff_moved")),
+            "cutoff_note": state.get("cutoff_note"),
+        }
+        if not_carried:
+            facts["not_carried_items"] = not_carried
+            facts["policies"] = load_policies(deps.data_dir)
         composed = await deps.llm.compose_reply(
             language=state.get("language") or "en",
             goal="present_order_summary_and_ask_confirmation",
-            facts={
-                "draft_id": state.get("draft_id"),
-                "draft_version": current_version,
-                "order": enriched_draft,
-                "delivery_date": state.get("delivery_date"),
-                "cutoff_moved": bool(state.get("cutoff_moved")),
-                "cutoff_note": state.get("cutoff_note"),
-            },
+            facts=facts,
         )
         await deps.whatsapp.send_text(state["chat_id"], composed.text)
         return {
             "pending_question": composed.text,
             "sent_summary_version": current_version,
             "confirm_is_stale": False,
+            "not_carried_items": [],
             "outcome": "awaiting_user",
         }
 
@@ -717,6 +764,22 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             "outcome": "answered_question",
         }
 
+    async def reply_not_carried_only(state: OrderDeskState) -> dict[str, Any]:
+        composed = await deps.llm.compose_reply(
+            language=state.get("language") or "en",
+            goal="politely_explain_non_alcoholic_cold_drinks_only",
+            facts={
+                "not_carried_items": list(state.get("not_carried_items") or []),
+                "policies": load_policies(deps.data_dir),
+                "catalogue": state.get("catalogue") or [],
+            },
+        )
+        return {
+            "reply_text": composed.text,
+            "not_carried_items": [],
+            "outcome": "answered_question",
+        }
+
     # --- Answer strictly from DB ---
     async def answer_from_db(state: OrderDeskState) -> dict[str, Any]:
         intent = state.get("intent") or Intent.OTHER.value
@@ -835,6 +898,8 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
 
     def route_after_validate(state: OrderDeskState) -> str:
         decision = state.get("route_decision")
+        if decision == "not_carried_only":
+            return "reply_not_carried_only"
         if decision == "shop_confirm":
             return "prepare_confirm"
         if decision == "clarify":
@@ -912,6 +977,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
     builder.add_node("execute_cancel", execute_cancel)
     builder.add_node("keep_order_reply", keep_order_reply)
     builder.add_node("answer_from_db", answer_from_db)
+    builder.add_node("reply_not_carried_only", reply_not_carried_only)
     builder.add_node("prepare_staff_review", prepare_staff_review)
     builder.add_node("staff_review", staff_review_node)
     builder.add_node("apply_staff_decision", apply_staff_decision)
@@ -936,11 +1002,13 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
         "validate",
         route_after_validate,
         {
+            "reply_not_carried_only": "reply_not_carried_only",
             "prepare_confirm": "prepare_confirm",
             "prepare_clarify": "prepare_clarify",
             "prepare_staff_review": "prepare_staff_review",
         },
     )
+    builder.add_edge("reply_not_carried_only", "send_reply")
 
     builder.add_edge("prepare_clarify", "clarify")
     builder.add_edge("clarify", "interpret_clarify_reply")

@@ -22,5 +22,11 @@
     "title": "Pricing Policy",
     "body": "All orders are billed at current catalog prices stored in the distributor system. Discounts and custom quotes require staff approval.",
     "is_active": true
+  },
+  {
+    "policy_key": "product_assortment",
+    "title": "Product Assortment (Non-Alcoholic Cold Drinks Only)",
+    "body": "We sell non-alcoholic cold drinks and beverages only: carbonated sodas, packaged and sparkling drinking water, fruit drinks, iced teas, cold coffee, electrolyte hydration drinks, and spiced buttermilk. We do not carry alcoholic beverages (such as beer, wine, or spirits), tobacco, food, or other non-beverage items.",
+    "is_active": true
   }
 ]

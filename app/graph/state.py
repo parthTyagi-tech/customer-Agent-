@@ -40,6 +40,7 @@ class OrderDeskState(TypedDict, total=False):
     cutoff_note: str | None
     notes: str | None
     unreadable_parts: list[str]
+    not_carried_items: list[str]
 
     validation_issues: list[dict[str, Any]]
     clarify_rounds: int
