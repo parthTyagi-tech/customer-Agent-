@@ -19,14 +19,14 @@ DECIDE IN THIS EXACT PRIORITY ORDER:
 
 2. `greeting_and_store_info` (`guardrail_reason = "none"`):
    - Pure greetings, thanks, or casual openers ("hi", "hello", "namaste", "good morning", "hey there") with NO drink order, NO specific SKU stock/price question, and NOT replying yes/no/choice to an active pending order question.
-   - General store enquiries: "what do you sell?", "what products/brands do you carry?", "show me your categories", "who are you?", "how can I order?", "tell me about your store".
+   - General store enquiries AND browsing requests — **even if `has_pending_order_question` is true**: "what do you sell?", "what type of brands available?", "give me options", "show me your menu/categories", "which brands/flavors do you have?", "who are you?", "how can I order?".
 
 3. `beverage_order_and_query` (`guardrail_reason = "none"`):
-   - Any in-scope cold-drink/beverage order, modification, confirmation ("yes", "yes confirm my items please", "confirm it fast"), rejection, cancellation ("cancel my order", "yes cancel it"), clarifying answer/choice ("the first one", "300ml cans").
+   - Any in-scope cold-drink/beverage order, modification, confirmation ("yes", "yes confirm my items please", "confirm it fast"), rejection, cancellation ("cancel my order", "yes cancel it"), clarifying answer/choice ("the first one", "SolSpark 300ml", "classic cola").
    - Specific product stock or price queries ("do you have classic cola?", "price of Aamora mango 1L?").
    - Delivery cutoff time, delivery schedule, payment terms, order status, complaints about deliveries, or custom discount negotiations for beverages.
    - Mixed messages that contain at least one valid cold-drink item alongside an unsupported item (so the order parser keeps the valid cold drink and politely declines the unsupported item).
-   - If `has_pending_order_question` is true and the message is a short reply (yes, no, number, pack size, quantity change), ALWAYS choose `beverage_order_and_query`.
+   - If `has_pending_order_question` is true and the message is a short selection/reply (yes, no, number, brand, pack size, quantity change) — NOT a request to see available brands/options — choose `beverage_order_and_query`.
 
 Return `RouterDecision` with:
 - `lane`: exactly one of `beverage_order_and_query`, `greeting_and_store_info`, `guardrail_out_of_scope_or_injection`

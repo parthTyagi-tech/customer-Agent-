@@ -226,6 +226,21 @@ def _distinct_categories_and_brands(catalogue: list[dict[str, Any]]) -> tuple[li
     return categories, brands
 
 
+def _build_catalogue_options(catalogue: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compact menu options (brand, name, pack_size, price, currency) — zero stock counts."""
+    return [
+        {
+            "brand": str(item.get("brand", "")),
+            "name": str(item.get("name", "")),
+            "pack_size": str(item.get("pack_size", "")),
+            "price": str(item.get("price", "")),
+            "currency": str(item.get("currency", "")),
+        }
+        for item in catalogue
+        if item.get("is_active", True)
+    ]
+
+
 def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
     """Build and compile the versioned HITL WhatsApp Order Desk LangGraph StateGraph."""
 
@@ -298,9 +313,10 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             "language": decision.language,
         }
 
-    # --- Lane 2: Greetings & general store info ("what do you sell?") ---
+    # --- Lane 2: Greetings & general store info ("what do you sell?" / "give me options") ---
     async def handle_greeting_and_info(state: OrderDeskState) -> dict[str, Any]:
-        categories, brands = _distinct_categories_and_brands(state.get("catalogue") or [])
+        catalogue = state.get("catalogue") or []
+        categories, brands = _distinct_categories_and_brands(catalogue)
         shop = state.get("shop") or {}
         composed = await deps.llm.compose_reply(
             language=state.get("language") or "en",
@@ -310,6 +326,7 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
                 "product_assortment": _get_assortment_policy(deps.data_dir),
                 "available_categories": categories,
                 "available_brands": brands,
+                "catalogue_options": _build_catalogue_options(catalogue),
                 "order_cutoff_time": deps.settings.order_cutoff_time.isoformat(timespec="minutes"),
                 "timezone": deps.settings.timezone,
                 "messages": state.get("messages") or [],
@@ -553,19 +570,26 @@ def build_order_desk_graph(deps: GraphDeps, *, checkpointer: Any):
             {**state, "clarify_rounds": next_rounds},
             status="needs_clarification",
         )
+        catalogue_list = state.get("catalogue") or []
+        categories, brands = _distinct_categories_and_brands(catalogue_list)
+        clarify_facts: dict[str, Any] = {
+            "draft_id": state.get("draft_id"),
+            "draft_version": int(state.get("draft_version", 1)),
+            "issues": state.get("validation_issues") or [],
+            "not_carried_items": state.get("not_carried_items") or [],
+            "policies": load_policies(deps.data_dir),
+            "candidate_products": candidate_details,
+            "delivery_date": state.get("delivery_date"),
+            "cutoff_note": state.get("cutoff_note"),
+        }
+        if not candidate_details:
+            clarify_facts["available_brands"] = brands
+            clarify_facts["available_categories"] = categories
+            clarify_facts["catalogue_options"] = _build_catalogue_options(catalogue_list)
         composed = await deps.llm.compose_reply(
             language=state.get("language") or "en",
             goal="ask_shop_to_clarify_order_issues",
-            facts={
-                "draft_id": state.get("draft_id"),
-                "draft_version": int(state.get("draft_version", 1)),
-                "issues": state.get("validation_issues") or [],
-                "not_carried_items": state.get("not_carried_items") or [],
-                "policies": load_policies(deps.data_dir),
-                "candidate_products": candidate_details,
-                "delivery_date": state.get("delivery_date"),
-                "cutoff_note": state.get("cutoff_note"),
-            },
+            facts=clarify_facts,
         )
         await deps.whatsapp.send_text(state["chat_id"], composed.text)
         return {

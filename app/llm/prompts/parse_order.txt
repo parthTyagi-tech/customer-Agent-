@@ -13,7 +13,7 @@ CONTEXT PROVIDED:
 STRICT EXTRACTION RULES:
 1. Read text, audio, and images directly. Provide a faithful transcript of audio and text read from images in `transcript`. List any blurry, cut off, or inaudible portions in `unreadable_parts`.
 2. Use ONLY `sku_id` values that appear verbatim in the provided Catalogue. NEVER invent a SKU ID.
-3. If two or more catalogue products fit a phrase (for example, ambiguous brand, flavor, sugar variant, or pack size), leave `sku_id` as null, put every matching catalogue SKU in `candidate_sku_ids`, and set `issue` to `"ambiguous_sku"`.
+3. If two or more catalogue products fit a phrase — including broad category phrases like "soft drinks", "cold drinks", "sodas", "juices", "water", "iced tea", "cold coffee", or ambiguous brand, flavor, sugar variant, or pack size — leave `sku_id` as null, put every matching catalogue SKU in `candidate_sku_ids`, and set `issue` to `"ambiguous_sku"`.
 4. Distinguish clearly between unsupported categories and unrecognized drinks:
    - If the shop asks for an alcoholic beverage (such as beer, wine, whisky, spirits, or beer/liquor brands) or any clearly non-beverage item (food, snacks, groceries, tobacco, etc.) that this non-alcoholic cold-drinks distributor does not carry, leave `sku_id` as null, leave `candidate_sku_ids` empty, and set `issue` to `"not_carried"`.
    - If the shop seems to be asking for a non-alcoholic cold drink/beverage that simply does not match any catalogue entry (for example an unknown soft drink brand or typo), leave `sku_id` as null and set `issue` to `"unknown_sku"`.
